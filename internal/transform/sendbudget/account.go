@@ -371,7 +371,9 @@ func (a *account) fence(reason string) {
 
 func (a *account) fenceLocked(reason string, crossing int64) {
 	a.fenced, a.reason, a.crossing = true, reason, crossing
-	_ = a.appendRecord(&record{Type: "fence", Reason: reason, Send: crossing}) // A lost fence line re-fences at the next admission once the limit is spent; a caller fence is re-sent by its config.
+	// A lost fence line is recovered: a spent limit fences again at the next
+	// admission, and the host keeps a caller's fence in every config it writes.
+	_ = a.appendRecord(&record{Type: "fence", Reason: reason, Send: crossing}) // see above
 	a.signal()
 }
 

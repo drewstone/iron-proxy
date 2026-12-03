@@ -358,3 +358,64 @@ func TestSendBudget_TheCallersFenceIsPermanent(t *testing.T) {
 	require.True(t, r.Quiescent)
 	require.Zero(t, up.received.Load())
 }
+
+// The crossing settles before the client can see the stream finish: a client
+// that starts its next step the moment it reads [DONE], while the upstream
+// still holds the connection open, is refused.
+func TestSendBudget_TheCrossingSettlesBeforeTheClientReadsDone(t *testing.T) {
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	var received atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // the request content does not matter here
+		received.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"glm-5.3-flash\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500,\"prompt_tokens_details\":{\"cached_tokens\":200}}}\n\ndata: [DONE]\n\n")
+		w.(http.Flusher).Flush()
+		<-hold
+	}))
+	t.Cleanup(upstream.Close)
+	proxyAddr := budgetProxy(t, "settle-before-done", filepath.Join(t.TempDir(), "a.jsonl"), sendCost, 100_000, 2, "")
+
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/coding/paas/v4/chat/completions", proxyAddr), strings.NewReader("{}"))
+	require.NoError(t, err)
+	req.Host = strings.TrimPrefix(upstream.URL, "http://")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	for {
+		line, err := reader.ReadString('\n')
+		require.NoError(t, err)
+		if strings.TrimSpace(line) == "data: [DONE]" {
+			break
+		}
+	}
+	// The first response's body has not ended, and a slot is free; only the settled crossing refuses.
+	require.Equal(t, http.StatusForbidden, send(proxyAddr, upstream.URL, "").status)
+	require.EqualValues(t, 1, received.Load())
+	require.Equal(t, sendbudget.StateSettled, receiptFor(t, "settle-before-done").Sends[0].State)
+}
+
+// A JSON response is held whole and settled before its first byte reaches the client.
+func TestSendBudget_AJSONResponseSettlesBeforeItIsReleased(t *testing.T) {
+	var received atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // the request content does not matter here
+		received.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"model":"glm-5.3-flash","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"prompt_tokens_details":{"cached_tokens":200}}}`)
+	}))
+	t.Cleanup(upstream.Close)
+	proxyAddr := budgetProxy(t, "json-settles", filepath.Join(t.TempDir(), "a.jsonl"), sendCost, 100_000, 1, "")
+
+	first := send(proxyAddr, upstream.URL, "")
+	require.Equal(t, 200, first.status)
+	require.Contains(t, first.body, `"content":"ok"`)
+	require.Equal(t, http.StatusForbidden, send(proxyAddr, upstream.URL, "").status)
+	r := receiptFor(t, "json-settles")
+	require.EqualValues(t, sendCost, r.ProvenMicros)
+	require.EqualValues(t, 1, r.CrossingSend)
+	require.EqualValues(t, 1, received.Load())
+}
