@@ -541,8 +541,9 @@ func TestSendBudget_ABudgetedHostIsReachedOnlyByMeteredSends(t *testing.T) {
 		require.Equal(t, http.StatusForbidden, r.status, c.path)
 		require.Contains(t, r.body, `"reason":"`+c.reason+`"`, c.path)
 	}
-	ws := request(http.MethodPost, "/api/coding/paas/v4/chat/completions", http.Header{
+	ws := request(http.MethodGet, "/api/coding/paas/v4/realtime", http.Header{
 		"Connection": {"Upgrade"}, "Upgrade": {"websocket"},
+		"Sec-Websocket-Version": {"13"}, "Sec-Websocket-Key": {"dGhlIHNhbXBsZSBub25jZQ=="},
 	})
 	require.NoError(t, ws.err)
 	require.Equal(t, http.StatusForbidden, ws.status)
