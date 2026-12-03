@@ -100,6 +100,9 @@ func (b *BufferedBody) StreamingReader() io.Reader {
 	return bytes.NewReader(b.data[pos:])
 }
 
+// Limit returns the cap NewBufferedBody was given; 0 means unlimited.
+func (b *BufferedBody) Limit() int64 { return b.maxBytes }
+
 // Len returns the total size of the buffered body, or -1 if the body has not
 // been buffered yet.
 func (b *BufferedBody) Len() int {

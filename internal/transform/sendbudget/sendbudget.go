@@ -9,10 +9,20 @@
 // to its end, prices the upstream's own usage at the authorization's rates,
 // and fences the authorization once its spend reaches the limit.
 //
-// The bound it keeps: the settlement that reaches the limit happens before the
-// client can read the end of that response, so no request that depends on it
-// is admitted, and at most max_in_flight sends, the crossing one included,
-// are outstanding from that point until the route is quiet.
+// A budget's rules name the metered requests. Every other request to a host
+// those rules name is refused, as is any request to such a host that the
+// proxy cannot read (a tunnel it does not terminate, a WebSocket), so the
+// credential reaches the upstream only on a metered send. Put the transform
+// after every transform that may refuse a request or set Accept-Encoding.
+//
+// The bound it keeps: a send settles before the client can read the end of
+// its response, and an event stream's tail from its first finish_reason on is
+// held until then, so no request that depends on the crossing response is
+// admitted; at most max_in_flight sends, the crossing one included, are
+// outstanding from that point until the route is quiet. A send whose cost the
+// proxy cannot prove (a broken stream, an unreadable body, a 5xx) is charged
+// unknown_send_micros, which the caller sets to at least the most one send
+// can cost (see Terms).
 package sendbudget
 
 import (
@@ -57,7 +67,8 @@ type config struct {
 }
 
 type budget struct {
-	rules   []hostmatch.Rule
+	rules   []hostmatch.Rule // the metered requests
+	hosts   []hostmatch.Rule // every request to a host the rules name
 	account *account
 }
 
@@ -79,7 +90,14 @@ func newFromConfig(c config, now func() time.Time) (*SendBudget, error) {
 		return nil, errors.New("send_budget: at least one budget is required")
 	}
 	seen := map[string]bool{}
-	out := &SendBudget{}
+	type opening struct {
+		b     budgetConfig
+		rules []hostmatch.Rule
+		hosts []hostmatch.Rule
+		terms Terms
+	}
+	// Validate every budget before opening any, so a refused config writes no ledger.
+	var openings []opening
 	for i, b := range c.Budgets {
 		prefix := fmt.Sprintf("send_budget budgets[%d]", i)
 		if !validID(b.Authorization) {
@@ -93,6 +111,14 @@ func newFromConfig(c config, now func() time.Time) (*SendBudget, error) {
 			return nil, fmt.Errorf("%s: at least one rule is required", prefix)
 		}
 		rules, err := hostmatch.CompileRules(b.Rules, prefix)
+		if err != nil {
+			return nil, err
+		}
+		hostOnly := make([]hostmatch.RuleConfig, len(b.Rules))
+		for j, r := range b.Rules {
+			hostOnly[j] = hostmatch.RuleConfig{Host: r.Host, CIDR: r.CIDR}
+		}
+		hosts, err := hostmatch.CompileRules(hostOnly, prefix)
 		if err != nil {
 			return nil, err
 		}
@@ -114,18 +140,23 @@ func newFromConfig(c config, now func() time.Time) (*SendBudget, error) {
 			return nil, fmt.Errorf("%s: ledger must be an absolute path", prefix)
 		}
 		terms := Terms{LimitMicros: b.LimitMicros, UnknownSendMicros: b.UnknownSendMicros, MaxInFlight: b.MaxInFlight, Models: models}
-		a := openAccount(b.Authorization, b.Ledger, terms, b.LedgerMustExist, now)
-		if b.Fenced {
+		openings = append(openings, opening{b: b, rules: rules, hosts: hosts, terms: terms})
+	}
+	out := &SendBudget{}
+	for _, o := range openings {
+		a := openAccount(o.b.Authorization, o.b.Ledger, o.terms, o.b.LedgerMustExist, now)
+		if o.b.Fenced {
 			_ = a.fence("caller") // the config keeps this fence, so every rebuild applies it again
 		}
-		out.budgets = append(out.budgets, budget{rules: rules, account: a})
+		out.budgets = append(out.budgets, budget{rules: o.rules, hosts: o.hosts, account: a})
 	}
 	return out, nil
 }
 
-// maxRate caps a rate at 10^12 micro-USD per million tokens ($1M per token),
-// which keeps a priced response well inside int64.
-const maxRate = 1_000_000_000_000
+// maxRate caps a rate at 10^9 micro-USD per million tokens ($1,000 per
+// million tokens, far above any model's price); with maxTokens it keeps a
+// priced response inside int64.
+const maxRate = 1_000_000_000
 
 func validID(id string) bool {
 	if len(id) == 0 || len(id) > 128 {
@@ -148,14 +179,24 @@ func (t *SendBudget) TransformRequest(ctx context.Context, tctx *transform.Trans
 		// The CONNECT carries no request yet; the requests inside it are admitted one by one.
 		return &transform.TransformResult{Action: transform.ActionContinue}, nil
 	}
+	for _, o := range tctx.Upstream {
+		if _, ok := o.(*exchange); ok {
+			// One send per request: an earlier send_budget entry admitted it.
+			return &transform.TransformResult{Action: transform.ActionContinue}, nil
+		}
+	}
 	for _, b := range t.budgets {
-		if !hostmatch.MatchAnyRule(b.rules, req) {
+		if !hostmatch.MatchAnyRule(b.hosts, req) {
 			continue
 		}
 		a := b.account
 		if tctx.Mode != transform.ModeMITM || isWebSocketUpgrade(req) {
 			// The proxy cannot see this exchange's requests or usage, so it cannot count them.
 			return refuse(tctx, req, a, "unmetered_transport"), nil
+		}
+		if !hostmatch.MatchAnyRule(b.rules, req) {
+			// The credential for this host reaches it only on a metered send.
+			return refuse(tctx, req, a, "unmetered_request"), nil
 		}
 		s, err := a.admit(ctx)
 		if err != nil {
@@ -173,7 +214,7 @@ func (t *SendBudget) TransformRequest(ctx context.Context, tctx *transform.Trans
 		// upstream from compressing a body this proxy would then fail to price.
 		req.Header.Set("Accept-Encoding", "identity")
 		tctx.Upstream = append(tctx.Upstream, &exchange{account: a, send: s})
-		// One send per request: a request matched by two budgets is counted by the first.
+		// One send per request: a request to hosts of two budgets is counted by the first.
 		return &transform.TransformResult{Action: transform.ActionContinue}, nil
 	}
 	return &transform.TransformResult{Action: transform.ActionContinue}, nil
@@ -195,11 +236,14 @@ func (t *SendBudget) TransformResponse(_ context.Context, tctx *transform.Transf
 		ex.settle(StateRefused, resp.StatusCode, "", nil, "upstream_refused")
 	case resp.StatusCode >= 500 || resp.StatusCode < 200:
 		ex.settle(StateUnknown, resp.StatusCode, "", nil, "upstream_error")
+	case encoded(resp):
+		// A coded body cannot be priced; it settles before any of it reaches the client.
+		ex.settle(StateUnknown, resp.StatusCode, "", nil, "unreadable_body")
 	default:
 		ex.status = resp.StatusCode
 		body := transform.RequireBufferedBody(resp.Body)
-		m := newMeter(body.StreamingReader(), body, ex, isEventStream(resp), encoded(resp))
-		resp.Body = transform.NewBufferedBody(m, 0)
+		m := newMeter(body.StreamingReader(), body, ex, isEventStream(resp))
+		resp.Body = transform.NewBufferedBody(m, body.Limit())
 	}
 	tctx.Annotate("send", ex.send.Send)
 	return &transform.TransformResult{Action: transform.ActionContinue}, nil
@@ -215,7 +259,7 @@ type exchange struct {
 	wrote bool
 }
 
-func (e *exchange) WroteRequest() {
+func (e *exchange) RequestStarted() {
 	e.mu.Lock()
 	e.wrote = true
 	e.mu.Unlock()
@@ -228,7 +272,7 @@ func (e *exchange) written() bool {
 }
 
 // Failed settles a send whose exchange ended without a relayed response: one
-// the upstream never received is proven free, one it received is unknown.
+// whose request never started upstream is proven free, any other is unknown.
 func (e *exchange) Failed() { e.end("exchange_failed") }
 
 // Done settles whatever is still open when the handler returns.
@@ -268,17 +312,17 @@ func encoded(resp *http.Response) bool {
 // refuse answers a request the authorization does not admit. The proxy sends
 // nothing upstream, and 403 is a status OpenAI-compatible clients do not retry.
 func refuse(tctx *transform.TransformContext, req *http.Request, a *account, reason string) *transform.TransformResult {
-	r := a.receipt()
+	limit, proven, unknown, fenceReason := a.totals()
 	tctx.Annotate("authorization", a.id)
 	tctx.Annotate("refused", reason)
 	body, _ := json.Marshal(map[string]any{ // a map of strings and integers always encodes
 		"code":           "MODEL_SEND_BUDGET_REFUSED",
 		"reason":         reason,
 		"authorization":  a.id,
-		"limit_micros":   r.Terms.LimitMicros,
-		"spent_micros":   r.ProvenMicros + r.UnknownMicros,
-		"unknown_micros": r.UnknownMicros,
-		"fence_reason":   r.FenceReason,
+		"limit_micros":   limit,
+		"spent_micros":   proven + unknown,
+		"unknown_micros": unknown,
+		"fence_reason":   fenceReason,
 		"policy":         "send_budget",
 		"nextStep":       "This sandbox's model spending authorization admits no further request; the caller reads its receipt.",
 	})

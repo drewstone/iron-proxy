@@ -212,14 +212,15 @@ type BodyCapture interface {
 // UpstreamObserver follows one upstream exchange that a request transform
 // admitted. A transform that must know whether a request could have reached
 // the upstream, such as one that counts billable sends, attaches itself to
-// TransformContext.Upstream. The proxy calls WroteRequest once the whole
-// request has been written upstream, Failed when the exchange ends without a
-// response that the proxy relays (before the proxy answers the client), and
-// Done exactly once when the request handler returns, on every path.
-// Implementations must be safe to call from the request goroutine and from
-// net/http's transport goroutines.
+// TransformContext.Upstream. The proxy calls RequestStarted once it has begun
+// writing the request upstream (its headers are written), after which the
+// upstream may act on it; Failed when the exchange ends without relaying the
+// upstream's response (before the proxy answers the client); and Done exactly
+// once when the request handler returns, on every path. Implementations must
+// be safe to call from the request goroutine and from net/http's transport
+// goroutines.
 type UpstreamObserver interface {
-	WroteRequest()
+	RequestStarted()
 	Failed()
 	Done()
 }

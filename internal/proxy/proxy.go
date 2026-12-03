@@ -407,10 +407,11 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		}
 		clientUpgrade = r.Clone(r.Context())
 	}
+	// Observers a request transform attaches learn the end of the exchange on
+	// every path below, refusals and panics included.
+	defer upstreamDone(tctx)
 	// Run request transforms
 	rejectResp, err := pl.ProcessRequest(r.Context(), tctx, r, &result.RequestTransforms)
-	// Observers learn the end of the exchange on every path below, refusals included.
-	defer upstreamDone(tctx)
 	// Copy any captured request body from the body_capture transform's side
 	// channel onto the PipelineResult so the audit emitters can render it as
 	// a top-level field. Done unconditionally so reject + error paths still
@@ -674,6 +675,10 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 
 	result.Action = transform.ShortCircuitAction(result.ResponseTransforms)
 	result.StatusCode = finalResp.StatusCode
+	if result.Action != transform.ActionContinue {
+		// A transform replaced the upstream's response; it is not relayed.
+		upstreamFailed(tctx)
+	}
 
 	// MCP response wrapping: filter tools/list payloads and other JSON-RPC
 	// messages on streams from a matched MCP server. WrapResponseBody
@@ -698,21 +703,18 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	p.writeResponse(w, finalResp)
 }
 
-// observeUpstreamWrite reports to each observer once the whole request has
-// been written upstream. A write that failed part way left no complete request
-// for the upstream to act on, so it is not reported.
+// observeUpstreamWrite reports to each observer once the request's headers
+// are written upstream. Before that the upstream holds no request it could act
+// on; from then on it may, even if the rest of the write fails.
 func observeUpstreamWrite(ctx context.Context, tctx *transform.TransformContext) context.Context {
 	if len(tctx.Upstream) == 0 {
 		return ctx
 	}
 	observers := tctx.Upstream
 	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
-		WroteRequest: func(info httptrace.WroteRequestInfo) {
-			if info.Err != nil {
-				return
-			}
+		WroteHeaders: func() {
 			for _, o := range observers {
-				o.WroteRequest()
+				o.RequestStarted()
 			}
 		},
 	})

@@ -509,3 +509,155 @@ func TestSendBudget_AContinuedAuthorizationWithoutItsLedgerStaysFenced(t *testin
 	require.True(t, r.Fenced)
 	require.True(t, r.Quiescent)
 }
+
+// A budgeted host is reached only by metered sends: any other request to it,
+// which the proxy would otherwise let carry the credential, is refused.
+func TestSendBudget_ABudgetedHostIsReachedOnlyByMeteredSends(t *testing.T) {
+	up := newModelUpstream(t, 1000, 200, 500)
+	id := authorizationID("guarded-host")
+	proxyAddr := budgetProxy(t, id, filepath.Join(t.TempDir(), "a.jsonl"), 1_000_000, 100_000, 1, "")
+	request := func(method, path string, header http.Header) sendResult {
+		req, err := http.NewRequest(method, "http://"+proxyAddr+path, strings.NewReader("{}"))
+		require.NoError(t, err)
+		req.Host = strings.TrimPrefix(up.URL, "http://")
+		for k, v := range header {
+			req.Header[k] = v
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			return sendResult{err: err}
+		}
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		return sendResult{status: resp.StatusCode, body: string(body), err: err}
+	}
+	for _, c := range []struct{ method, path, reason string }{
+		{http.MethodGet, "/api/coding/paas/v4/models", "unmetered_request"},
+		{http.MethodPost, "/api/paas/v4/chat/completions", "unmetered_request"},
+		{http.MethodPost, "//api/coding/paas/v4/chat/completions", "unmetered_request"},
+	} {
+		r := request(c.method, c.path, nil)
+		require.NoError(t, r.err)
+		require.Equal(t, http.StatusForbidden, r.status, c.path)
+		require.Contains(t, r.body, `"reason":"`+c.reason+`"`, c.path)
+	}
+	ws := request(http.MethodPost, "/api/coding/paas/v4/chat/completions", http.Header{
+		"Connection": {"Upgrade"}, "Upgrade": {"websocket"},
+	})
+	require.NoError(t, ws.err)
+	require.Equal(t, http.StatusForbidden, ws.status)
+	require.Contains(t, ws.body, `"reason":"unmetered_transport"`)
+	require.EqualValues(t, 0, up.received.Load())
+	require.Empty(t, receiptFor(t, id).Sends)
+}
+
+// A client that ends its turn on finish_reason cannot see it before the send
+// settles: the stream's tail from that chunk on is held until [DONE].
+func TestSendBudget_TheTailFromFinishReasonIsHeldUntilTheSendSettles(t *testing.T) {
+	gate := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // the request content does not matter here
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		f := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"glm-5.3-flash\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n")
+		f.Flush()
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"glm-5.3-flash\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n")
+		f.Flush()
+		<-gate
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"glm-5.3-flash\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500,\"prompt_tokens_details\":{\"cached_tokens\":200}}}\n\ndata: [DONE]\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+	id := authorizationID("finish-reason-tail")
+	proxyAddr := budgetProxy(t, id, filepath.Join(t.TempDir(), "a.jsonl"), sendCost, 100_000, 2, "")
+
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/coding/paas/v4/chat/completions", proxyAddr), strings.NewReader("{}"))
+	require.NoError(t, err)
+	req.Host = strings.TrimPrefix(upstream.URL, "http://")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	reader := bufio.NewReader(resp.Body)
+	first, err := reader.ReadString('\n')
+	require.NoError(t, err)
+	require.Contains(t, first, `"content":"ok"`)
+
+	finish := make(chan sendbudget.Receipt, 1)
+	go func() {
+		for {
+			line, err := reader.ReadString('\n')
+			if err != nil {
+				close(finish)
+				return
+			}
+			if strings.Contains(line, "finish_reason\":\"stop") {
+				finish <- receiptFor(t, id) // the receipt at the moment the client could end its turn
+				return
+			}
+		}
+	}()
+	select {
+	case <-finish:
+		t.Fatal("the client read finish_reason while its send was unsettled")
+	case <-time.After(300 * time.Millisecond): // an absence check: a correct proxy never delivers it before the gate opens
+	}
+	close(gate)
+	r, ok := <-finish
+	require.True(t, ok)
+	require.Equal(t, sendbudget.StateSettled, r.Sends[0].State)
+	require.True(t, r.Fenced, "the crossing settled before the client could act on it")
+	require.Equal(t, http.StatusForbidden, send(proxyAddr, upstream.URL, "").status)
+}
+
+// A stream that breaks after showing usage costs at least that usage, even
+// when it exceeds the flat unknown-send charge.
+func TestSendBudget_ABrokenStreamCostsAtLeastTheUsageItShowed(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // the request content does not matter here
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"glm-5.3-flash\",\"choices\":[],\"usage\":{\"prompt_tokens\":100000,\"completion_tokens\":10000}}\n\n")
+		w.(http.Flusher).Flush()
+		conn, _, err := w.(http.Hijacker).Hijack()
+		if err == nil {
+			_ = conn.Close() // the break is the point
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	id := authorizationID("broken-floor")
+	proxyAddr := budgetProxy(t, id, filepath.Join(t.TempDir(), "a.jsonl"), 10_000_000, 1_000, 1, "")
+	_ = send(proxyAddr, upstream.URL, "") // the relay ends early; the receipt is the result
+	require.Eventually(t, func() bool { return receiptFor(t, id).InFlight == 0 }, 5*time.Second, 10*time.Millisecond)
+	r := receiptFor(t, id)
+	require.Equal(t, sendbudget.StateUnknown, r.Sends[0].State)
+	// 100000*1 + 10000*2 = 120000 micro-USD, above the 1000 flat charge.
+	require.EqualValues(t, 120_000, r.Sends[0].CostMicros)
+}
+
+// A body the upstream codes against the proxy's request cannot be priced: it
+// settles as unknown before any of it reaches the client.
+func TestSendBudget_ACodedBodySettlesBeforeItIsRelayed(t *testing.T) {
+	var asked atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // the request content does not matter here
+		asked.Store(r.Header.Get("Accept-Encoding"))
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Encoding", "gzip")
+		_, _ = w.Write([]byte{0x1f, 0x8b})
+	}))
+	t.Cleanup(upstream.Close)
+	id := authorizationID("coded-body")
+	proxyAddr := budgetProxy(t, id, filepath.Join(t.TempDir(), "a.jsonl"), 10_000_000, 40_000, 1, "")
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/coding/paas/v4/chat/completions", proxyAddr), strings.NewReader("{}"))
+	require.NoError(t, err)
+	req.Host = strings.TrimPrefix(upstream.URL, "http://")
+	req.Header.Set("Accept-Encoding", "gzip")
+	resp, err := http.DefaultTransport.RoundTrip(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	r := receiptFor(t, id) // headers are here; the body is not yet read
+	require.Equal(t, sendbudget.StateUnknown, r.Sends[0].State)
+	require.Equal(t, "unreadable_body", r.Sends[0].Reason)
+	require.EqualValues(t, 40_000, r.UnknownMicros)
+	require.Equal(t, "identity", asked.Load())
+}

@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -42,6 +41,12 @@ type Rate struct {
 // Terms are what an authorization allows. They are fixed when its ledger
 // opens: a later config naming the same authorization with other terms
 // fences it instead of granting new authority.
+//
+// UnknownSendMicros is the liability of a send whose cost the proxy cannot
+// prove. The limit bounds real spend only when it is at least the most one
+// send can cost on the route (a full context priced at the input rate plus a
+// full answer at the output rate): an unknown send is charged the larger of
+// it and the cost of the usage the response had already shown.
 type Terms struct {
 	LimitMicros       int64           `json:"limit_micros"`
 	UnknownSendMicros int64           `json:"unknown_send_micros"`
@@ -111,9 +116,10 @@ type Receipt struct {
 // config that names the authorization shares it, so a reload neither resets
 // its counts nor loses the sends still in flight under the old pipeline.
 type account struct {
-	id    string
-	terms Terms
-	now   func() time.Time
+	id         string
+	terms      Terms
+	ledgerPath string
+	now        func() time.Time
 
 	mu       sync.Mutex
 	changed  chan struct{} // closed and replaced on every state change
@@ -128,6 +134,9 @@ type account struct {
 	crossing int64
 	// fenceRecorded is false while a fence the ledger should hold is not yet written.
 	fenceRecorded bool
+	// broken is set once a ledger write fails: the file may end in a partial
+	// line, so nothing more is written after it and no send is admitted.
+	broken bool
 }
 
 var (
@@ -146,16 +155,26 @@ func openAccount(id, ledgerPath string, terms Terms, mustExist bool, now func() 
 	registryMu.Lock()
 	defer registryMu.Unlock()
 	if a, ok := registry[id]; ok {
-		if !a.terms.equal(terms) {
+		if !a.terms.equal(terms) || a.ledgerPath != ledgerPath {
 			_ = a.fence("terms_changed") // the fence holds in memory; the restarted process refuses the changed terms again
 		}
 		return a
 	}
-	a := &account{id: id, terms: terms, now: now, changed: make(chan struct{}), next: 1, sends: map[int64]*SendReceipt{}}
-	if err := a.load(ledgerPath, mustExist); errors.Is(err, errLedgerMissing) {
-		a.fenced, a.reason, a.fenceRecorded = true, errLedgerMissing.Error(), true
-	} else if err != nil {
-		a.fenced, a.reason, a.fenceRecorded = true, "ledger_unavailable: "+err.Error(), true
+	a := &account{id: id, terms: terms, ledgerPath: ledgerPath, now: now, changed: make(chan struct{}), next: 1, sends: map[int64]*SendReceipt{}}
+	if err := a.load(ledgerPath, mustExist); err != nil {
+		a.fenced, a.fenceRecorded = true, true
+		a.reason = "ledger_unavailable: " + err.Error()
+		if errors.Is(err, errLedgerMissing) {
+			a.reason = errLedgerMissing.Error()
+		}
+		// A send replayed from a ledger this process cannot trust is in
+		// nobody's flight: it is charged as unknown and the account is quiet.
+		for _, s := range a.sends {
+			if s.State == StateInFlight {
+				a.applySettle(s, &record{State: StateUnknown, CostMicros: a.terms.UnknownSendMicros, Reason: "ledger_unreadable"})
+			}
+		}
+		a.inFlight = 0
 	}
 	registry[id] = a
 	return a
@@ -163,9 +182,11 @@ func openAccount(id, ledgerPath string, terms Terms, mustExist bool, now func() 
 
 // load replays the ledger, or starts one. A send admitted before a restart and
 // never settled may have reached the upstream, so it settles as unknown. A
-// torn final line is a record whose write never returned: an admission whose
-// write never returned never released its request, so dropping the line loses
-// no send.
+// torn final line is the last write, which failed, and nothing was written
+// after it (see broken). A torn admission never released its request; a torn
+// settlement leaves its send unsettled, so it settles as unknown here; a torn
+// fence is fenced again by the replayed spend or by the caller. The ledger is
+// held under an exclusive lock, so a second process cannot write it too.
 func (a *account) load(path string, mustExist bool) error {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
@@ -179,19 +200,19 @@ func (a *account) load(path string, mustExist bool) error {
 		return err
 	}
 	complete := bytes.LastIndexByte(data, '\n') + 1
-	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o600)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
+	}
+	if err := lockFile(f); err != nil {
+		_ = f.Close() // the lock error is the one returned
+		return fmt.Errorf("ledger is held by another process: %w", err)
 	}
 	if complete < len(data) {
 		if err := f.Truncate(int64(complete)); err != nil {
 			_ = f.Close() // the truncate error is the one returned
 			return err
 		}
-	}
-	if _, err := f.Seek(int64(complete), io.SeekStart); err != nil {
-		_ = f.Close() // the seek error is the one returned
-		return err
 	}
 	a.ledger = f
 	opened := false
@@ -250,23 +271,37 @@ func (a *account) load(path string, mustExist bool) error {
 	return nil
 }
 
-// appendRecord stamps r and writes it durably.
+// appendRecord stamps r and writes it durably. After a failed write the
+// ledger may end in a partial line, so it takes no further record: a replay
+// drops that torn line, and nothing valid follows it.
 func (a *account) appendRecord(r *record) error {
 	r.At = a.now().UTC().Format(time.RFC3339Nano)
 	if a.ledger == nil {
 		return errors.New("no ledger")
+	}
+	if a.broken {
+		return errors.New("ledger write failed earlier")
 	}
 	line, err := json.Marshal(r)
 	if err != nil {
 		return err
 	}
 	if _, err := a.ledger.Write(append(line, '\n')); err != nil {
+		a.broken = true
 		return err
 	}
-	return a.ledger.Sync()
+	if err := a.ledger.Sync(); err != nil {
+		a.broken = true
+		return err
+	}
+	return nil
 }
 
 func (a *account) spent() int64 { return a.proven + a.unknown }
+
+// maxTokens bounds a priced token count. With rates at most maxRate, each of
+// the three terms of a price stays below 10^18, so their sum fits an int64.
+const maxTokens = 1_000_000_000
 
 func (a *account) signal() {
 	close(a.changed)
@@ -287,6 +322,10 @@ func (a *account) admit(ctx context.Context) (*SendReceipt, error) {
 		if a.fenced {
 			a.mu.Unlock()
 			return nil, errFenced
+		}
+		if a.broken {
+			a.mu.Unlock()
+			return nil, errors.New("ledger: an earlier write failed")
 		}
 		if a.inFlight < a.terms.MaxInFlight {
 			r := &record{Type: "admit", Send: a.next}
@@ -334,11 +373,15 @@ func (a *account) settleLocked(s *SendReceipt, state string, status int, model s
 		}
 	}
 	if r.State == StateUnknown {
+		// The usage a broken response had already shown is a floor on its cost.
 		r.CostMicros = a.terms.UnknownSendMicros
+		if cost, ok := a.price(model, usage); ok && cost > r.CostMicros {
+			r.CostMicros = cost
+		}
 	}
 	// A settlement the ledger cannot hold stays in memory; after a restart the
 	// send replays as admitted and unsettled, which settles it as unknown.
-	_ = a.appendRecord(r) // see the comment above: the conservative replay covers a lost line.
+	_ = a.appendRecord(r) // see the comment above and Terms: unknown is the most one send costs.
 	a.applySettle(s, r)
 	a.inFlight--
 	if !a.fenced && a.spent() >= a.terms.LimitMicros {
@@ -361,7 +404,8 @@ func (a *account) applySettle(s *SendReceipt, r *record) {
 // A model is priced by its exact id or, for a served snapshot such as
 // glm-5.3-flash-250930, by the id it extends with a dated suffix.
 func (a *account) price(model string, usage *Usage) (int64, bool) {
-	if usage == nil || usage.Input < 0 || usage.Output < 0 || usage.CachedInput < 0 || usage.CachedInput > usage.Input {
+	if usage == nil || usage.Input < 0 || usage.Output < 0 || usage.CachedInput < 0 || usage.CachedInput > usage.Input ||
+		usage.Input > maxTokens || usage.Output > maxTokens {
 		return 0, false
 	}
 	rate, ok := rateFor(a.terms.Models, model)
@@ -436,6 +480,13 @@ func (a *account) sortedSends() []*SendReceipt {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Send < out[j].Send })
 	return out
+}
+
+// totals is the part of a receipt a refusal reports, without the sends.
+func (a *account) totals() (limit, proven, unknown int64, reason string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.terms.LimitMicros, a.proven, a.unknown, a.reason
 }
 
 // receipt snapshots the account.
