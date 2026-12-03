@@ -224,6 +224,7 @@ Transforms run in order. Built-in transforms:
 | `allowlist`    | Permits requests to matching domains/CIDRs; rejects everything else (403).                                              |
 | `secrets`      | Scans headers (and optionally query, path, or body) for proxy tokens and swaps in real secrets from environment variables. |
 | `body_capture` | Records decoded request bodies of matching hosts as `request_body` audit fields. Observation-only; never rejects.       |
+| `send_budget`  | Admits each metered model request as a durable, numbered send against a spending limit, prices the upstream's own usage, and refuses every send once the limit is spent. |
 
 ## Configuration
 
@@ -581,6 +582,60 @@ iron-proxy.
   > **Note:** a bug in `onepassword-sdk-go` breaks builds with `CGO_ENABLED=0`,
   > so iron-proxy pins a [fork](https://github.com/ironsh/onepassword-sdk-go)
   > via a `replace` directive in `go.mod` until the fix lands upstream.
+
+### Send budget
+
+`send_budget` is a hard spending bound enforced where a credential leaves the
+box. Each budget is one authorization: a limit in micro-USD, rates per model,
+and the rules that name its metered requests.
+
+```yaml
+transforms:
+  # Last, after every transform that may refuse a request or set Accept-Encoding.
+  - name: send_budget
+    config:
+      budgets:
+        - authorization: "run-4821"          # 1-128 of [A-Za-z0-9._:-]
+          rules:
+            - host: "api.z.ai"
+              methods: ["POST"]
+              paths: ["/api/coding/paas/v4/*"]
+          limit_micros: 5000000              # $5.00
+          unknown_send_micros: 400000        # at least the most one send can cost
+          max_in_flight: 1
+          ledger: "/var/lib/iron-proxy/send-budget/run-4821.jsonl"
+          # ledger_must_exist: true          # a continued authorization never starts afresh
+          models:                            # micro-USD per million tokens
+            glm-5.3-flash: {input: 300000, cached_input: 60000, output: 1200000}
+```
+
+- **Admission.** A request the rules select is a send. It gets the next send
+  number, written and fsynced to the ledger before any byte leaves; with
+  `max_in_flight` sends outstanding, it waits for one to settle. Any other
+  request to a host the rules name is refused (`unmetered_request`), as is one
+  the proxy cannot read (`unmetered_transport`: an SNI-only tunnel, a
+  WebSocket), so the credential reaches the upstream only on a metered send.
+- **Settlement.** A send settles once: `not_sent` when its headers never
+  reached the upstream, `refused` on a 3xx or 4xx, `settled` at the price of
+  the OpenAI-compatible `usage` its response carried, or `unknown`, charged
+  the larger of `unknown_send_micros` and the usage it had already shown (a
+  5xx, a broken or unreadable body, an unpriced model, a proxy restart).
+- **Ordering.** A send settles before the client can read its response's end.
+  An event stream's tail from its first `finish_reason` on is held until
+  `data: [DONE]` (or the end of the body); a JSON body is held whole.
+- **Fence.** Once proven plus unknown spend reaches the limit, the
+  authorization admits nothing more (403, code `MODEL_SEND_BUDGET_REFUSED`,
+  with `fence_reason`). From the crossing send until the route is quiet, at
+  most `max_in_flight` sends are outstanding, the crossing one included.
+- **Durability.** The ledger is append-only and held under an exclusive lock.
+  A restart replays it and charges any unsettled send as unknown. A reload
+  shares the authorization; a config that changes its terms fences it
+  (`terms_changed`). With `ledger_must_exist`, a missing ledger fences it
+  (`ledger_missing`).
+
+The bound is on real spend only when `unknown_send_micros` is at least the
+most one send can cost on the route: a full context at the input rate plus a
+full answer at the output rate.
 
 ### Judge
 
@@ -1087,9 +1142,14 @@ and the full `request_transforms`/`response_transforms` arrays with annotations.
 ## Management API
 
 iron-proxy can optionally expose an authenticated HTTP API for operational
-tasks. Currently it serves a single endpoint, `POST /v1/reload`, which re-reads
-the YAML config from disk and atomically swaps in a freshly built transform
-pipeline. The running pipeline is preserved if the new config is invalid.
+tasks. `POST /v1/reload` re-reads the YAML config from disk and atomically
+swaps in a freshly built transform pipeline; the running pipeline is preserved
+if the new config is invalid. `GET /v1/send-budgets` returns every send-budget
+receipt the process holds. `POST /v1/send-budgets/fence` with
+`{"authorization": "<id>", "wait_ms": <n>}` is the caller's stop: it fences the
+authorization durably, waits up to `wait_ms` (at most 60 s) until no send is
+in flight, and returns its receipt, whose `quiescent` field says whether it is
+quiet.
 
 The management server is disabled by default. To enable, add a `management`
 block to your config:
