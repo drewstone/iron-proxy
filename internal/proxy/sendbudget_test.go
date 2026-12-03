@@ -1,0 +1,360 @@
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/ironsh/iron-proxy/internal/transform"
+	"github.com/ironsh/iron-proxy/internal/transform/sendbudget"
+)
+
+// These scenarios drive the send_budget transform through the proxy against a
+// fake OpenAI-compatible model upstream, the only faked process boundary.
+// Each one states the issuer's bound: once a settled send brings the
+// authorization's spend to its limit, the proxy admits no further send, and
+// the sends outstanding from the crossing one until quiet number at most
+// max_in_flight.
+
+// modelUpstream answers chat completions as an event stream whose usage costs
+// a fixed number of tokens. Requests whose path names a gate wait for it.
+type modelUpstream struct {
+	*httptest.Server
+	received atomic.Int64
+	mu       sync.Mutex
+	gates    map[string]chan struct{}
+	arrived  chan string
+}
+
+func newModelUpstream(t *testing.T, input, cached, output int64) *modelUpstream {
+	m := &modelUpstream{gates: map[string]chan struct{}{}, arrived: make(chan string, 64)}
+	m.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // the whole request arrived; its content does not matter here
+		m.received.Add(1)
+		name := r.URL.Query().Get("gate")
+		m.arrived <- name
+		if name == "drop" {
+			// Accept the request, then vanish: the client cannot know whether it was processed.
+			conn, _, err := w.(http.Hijacker).Hijack()
+			require.NoError(t, err)
+			_ = conn.Close() // the drop is the point of this branch
+			return
+		}
+		if name != "" {
+			m.mu.Lock()
+			gate := m.gates[name]
+			m.mu.Unlock()
+			<-gate
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher := w.(http.Flusher)
+		chunk := func(v map[string]any) {
+			b, _ := json.Marshal(v) // a literal map of strings and numbers always encodes
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
+			flusher.Flush()
+		}
+		chunk(map[string]any{"model": "glm-5.3-flash-250930", "choices": []any{map[string]any{"index": 0, "delta": map[string]any{"content": "ok"}}}})
+		// A running total first, then the final one: the meter must keep the last.
+		chunk(map[string]any{"model": "glm-5.3-flash-250930", "choices": []any{}, "usage": map[string]any{"prompt_tokens": 1, "completion_tokens": 1}})
+		chunk(map[string]any{"model": "glm-5.3-flash-250930", "choices": []any{}, "usage": map[string]any{
+			"prompt_tokens": input, "completion_tokens": output, "prompt_tokens_details": map[string]any{"cached_tokens": cached},
+		}})
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
+	}))
+	t.Cleanup(m.Close)
+	return m
+}
+
+func (m *modelUpstream) gate(name string) chan struct{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	g := make(chan struct{})
+	m.gates[name] = g
+	return g
+}
+
+// budgetProxy starts a proxy whose only transform is one send_budget authorization.
+func budgetProxy(t *testing.T, authorization, ledger string, limit, unknown int64, maxInFlight int, extra string) string {
+	t.Helper()
+	factory, err := transform.Lookup("send_budget")
+	require.NoError(t, err)
+	node := mustYAMLNode(t, fmt.Sprintf(`
+budgets:
+  - authorization: %s
+    rules:
+      - host: "127.0.0.1"
+        methods: [POST]
+        paths: ["/api/coding/paas/v4/*"]
+    limit_micros: %d
+    unknown_send_micros: %d
+    max_in_flight: %d
+    models:
+      glm-5.3-flash: {input: 1000000, cached_input: 100000, output: 2000000}
+    ledger: %s
+%s`, authorization, limit, unknown, maxInFlight, ledger, extra))
+	tr, err := factory(node, testLogger())
+	require.NoError(t, err)
+	_, httpAddr, _, _ := startProxyWithTransforms(t, []transform.Transformer{tr})
+	return httpAddr
+}
+
+type sendResult struct {
+	status int
+	body   string
+	err    error
+}
+
+func send(proxyAddr, upstream, gate string) sendResult {
+	target := strings.Replace(upstream, "http://", "", 1)
+	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/coding/paas/v4/chat/completions?gate=%s", proxyAddr, gate), strings.NewReader(`{"model":"glm-5.3-flash","stream":true}`))
+	if err != nil {
+		return sendResult{err: err}
+	}
+	req.Host = target
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return sendResult{err: err}
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	return sendResult{status: resp.StatusCode, body: string(body), err: err}
+}
+
+func receiptFor(t *testing.T, authorization string) sendbudget.Receipt {
+	t.Helper()
+	for _, r := range sendbudget.Receipts() {
+		if r.Authorization == authorization {
+			return r
+		}
+	}
+	t.Fatalf("no receipt for %s", authorization)
+	return sendbudget.Receipt{}
+}
+
+// One send costs (1000-200)*1 + 200*0.1 + 500*2 = 1820 micro-USD.
+const sendCost = 1820
+
+func TestSendBudget_SequentialStepsStopAtTheCrossingSend(t *testing.T) {
+	up := newModelUpstream(t, 1000, 200, 500)
+	ledger := filepath.Join(t.TempDir(), "a.jsonl")
+	proxyAddr := budgetProxy(t, "seq-crossing", ledger, 3*sendCost+1, 100_000, 1, "")
+
+	var statuses []int
+	for i := 0; i < 6; i++ {
+		r := send(proxyAddr, up.URL, "")
+		require.NoError(t, r.err)
+		statuses = append(statuses, r.status)
+		if r.status == http.StatusForbidden {
+			require.Contains(t, r.body, "MODEL_SEND_BUDGET_REFUSED")
+		}
+	}
+	// Three sends leave 1 micro-USD; the fourth crosses; nothing after it leaves the proxy.
+	require.Equal(t, []int{200, 200, 200, 200, 403, 403}, statuses)
+	require.EqualValues(t, 4, up.received.Load())
+
+	r := receiptFor(t, "seq-crossing")
+	require.True(t, r.Fenced)
+	require.True(t, r.Quiescent)
+	require.Equal(t, "limit", r.FenceReason)
+	require.EqualValues(t, 4, r.CrossingSend)
+	require.EqualValues(t, 4*sendCost, r.ProvenMicros)
+	require.Len(t, r.Sends, 4)
+	for _, s := range r.Sends {
+		require.Equal(t, sendbudget.StateSettled, s.State)
+		require.Equal(t, "glm-5.3-flash-250930", s.Model)
+		require.Equal(t, &sendbudget.Usage{Input: 1000, CachedInput: 200, Output: 500}, s.Usage)
+	}
+}
+
+func TestSendBudget_ChildRacingTheCutoffIsTheOnlyOutstandingSend(t *testing.T) {
+	up := newModelUpstream(t, 1000, 200, 500)
+	ledger := filepath.Join(t.TempDir(), "a.jsonl")
+	proxyAddr := budgetProxy(t, "child-race", ledger, sendCost, 100_000, 2, "")
+
+	child := up.gate("child")
+	childDone := make(chan sendResult, 1)
+	go func() { childDone <- send(proxyAddr, up.URL, "child") }()
+	require.Equal(t, "child", <-up.arrived)
+
+	// A third request waits for a slot while two are in flight.
+	parent := up.gate("parent")
+	parentDone := make(chan sendResult, 1)
+	go func() { parentDone <- send(proxyAddr, up.URL, "parent") }()
+	require.Equal(t, "parent", <-up.arrived)
+	waiting := make(chan sendResult, 1)
+	go func() { waiting <- send(proxyAddr, up.URL, "") }()
+	require.Eventually(t, func() bool { return receiptFor(t, "child-race").InFlight == 2 }, 5*time.Second, 10*time.Millisecond)
+
+	// The parent's step settles and crosses the limit while the child is still in flight.
+	close(parent)
+	require.Equal(t, 200, (<-parentDone).status)
+	waited := <-waiting
+	require.Equal(t, http.StatusForbidden, waited.status, "the waiting request is refused once the crossing settles")
+	require.Equal(t, http.StatusForbidden, send(proxyAddr, up.URL, "").status, "an automatic next step after the crossing is refused")
+
+	r := receiptFor(t, "child-race")
+	require.True(t, r.Fenced)
+	require.False(t, r.Quiescent, "the child admitted before the crossing is still outstanding")
+	require.Equal(t, 1, r.InFlight)
+
+	close(child)
+	require.Equal(t, 200, (<-childDone).status)
+	r = receiptFor(t, "child-race")
+	require.True(t, r.Quiescent)
+	require.EqualValues(t, 2, up.received.Load())
+	// From the crossing send through quiescence: the crossing send and one child, max_in_flight = 2.
+	require.Len(t, r.Sends, 2)
+	require.EqualValues(t, 2, r.CrossingSend)
+	require.EqualValues(t, 2*sendCost, r.ProvenMicros)
+}
+
+func TestSendBudget_AmbiguousFailureKeepsItsLiabilityAndTheRetryIsAdmitted(t *testing.T) {
+	up := newModelUpstream(t, 1000, 200, 500)
+	ledger := filepath.Join(t.TempDir(), "a.jsonl")
+	proxyAddr := budgetProxy(t, "ambiguous-retry", ledger, 1_000_000, 50_000, 1, "")
+
+	dropped := send(proxyAddr, up.URL, "drop")
+	require.NoError(t, dropped.err)
+	require.Equal(t, http.StatusBadGateway, dropped.status)
+	retried := send(proxyAddr, up.URL, "")
+	require.Equal(t, 200, retried.status)
+
+	r := receiptFor(t, "ambiguous-retry")
+	require.Len(t, r.Sends, 2)
+	require.Equal(t, sendbudget.StateUnknown, r.Sends[0].State, "a request the upstream received without answering stays unknown")
+	require.EqualValues(t, 50_000, r.Sends[0].CostMicros)
+	require.Equal(t, sendbudget.StateSettled, r.Sends[1].State)
+	require.EqualValues(t, 50_000, r.UnknownMicros)
+	require.EqualValues(t, sendCost, r.ProvenMicros)
+	require.EqualValues(t, 2, up.received.Load())
+}
+
+func TestSendBudget_AmbiguousFailuresAloneReachTheLimit(t *testing.T) {
+	up := newModelUpstream(t, 1000, 200, 500)
+	proxyAddr := budgetProxy(t, "ambiguous-limit", filepath.Join(t.TempDir(), "a.jsonl"), 100_000, 50_000, 1, "")
+	for i := 0; i < 2; i++ {
+		require.Equal(t, http.StatusBadGateway, send(proxyAddr, up.URL, "drop").status)
+	}
+	require.Equal(t, http.StatusForbidden, send(proxyAddr, up.URL, "").status)
+	require.EqualValues(t, 2, up.received.Load())
+	require.EqualValues(t, 2, receiptFor(t, "ambiguous-limit").CrossingSend)
+}
+
+func TestSendBudget_ARequestThatNeverLeftCostsNothing(t *testing.T) {
+	proxyAddr := budgetProxy(t, "not-sent", filepath.Join(t.TempDir(), "a.jsonl"), sendCost, 100_000, 1, "")
+	dead, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	addr := dead.Addr().String()
+	require.NoError(t, dead.Close())
+
+	r := send(proxyAddr, "http://"+addr, "")
+	require.Equal(t, http.StatusBadGateway, r.status)
+	receipt := receiptFor(t, "not-sent")
+	require.Len(t, receipt.Sends, 1)
+	require.Equal(t, sendbudget.StateNotSent, receipt.Sends[0].State)
+	require.False(t, receipt.Fenced)
+	require.Zero(t, receipt.ProvenMicros+receipt.UnknownMicros)
+}
+
+func TestSendBudget_ClientCancelMidStreamIsUnknown(t *testing.T) {
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"glm-5.3-flash\",\"choices\":[]}\n\n")
+		w.(http.Flusher).Flush()
+		<-release
+	}))
+	t.Cleanup(upstream.Close)
+	t.Cleanup(func() { close(release) })
+	proxyAddr := budgetProxy(t, "cancel-mid-stream", filepath.Join(t.TempDir(), "a.jsonl"), 1_000_000, 70_000, 1, "")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s/api/coding/paas/v4/chat/completions", proxyAddr), strings.NewReader("{}"))
+	require.NoError(t, err)
+	req.Host = strings.TrimPrefix(upstream.URL, "http://")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	line, err := bufio.NewReader(resp.Body).ReadString('\n')
+	require.NoError(t, err)
+	require.Contains(t, line, "glm-5.3-flash")
+	cancel()
+	_ = resp.Body.Close() // the cancel is the point
+
+	require.Eventually(t, func() bool { return receiptFor(t, "cancel-mid-stream").InFlight == 0 }, 5*time.Second, 10*time.Millisecond)
+	r := receiptFor(t, "cancel-mid-stream")
+	require.Equal(t, sendbudget.StateUnknown, r.Sends[0].State)
+	require.EqualValues(t, 70_000, r.UnknownMicros)
+}
+
+func TestSendBudget_ARestartKeepsTheLedgerAndChargesAnUnsettledSend(t *testing.T) {
+	up := newModelUpstream(t, 1000, 200, 500)
+	ledger := filepath.Join(t.TempDir(), "a.jsonl")
+	// The ledger a process left when it stopped after admitting send 7 and before settling it.
+	terms := `{"limit_micros":200000,"unknown_send_micros":100000,"max_in_flight":1,"models":{"glm-5.3-flash":{"input":1000000,"cached_input":100000,"output":2000000}}}`
+	require.NoError(t, os.WriteFile(ledger, []byte(
+		`{"type":"open","authorization":"restart","terms":`+terms+`,"at":"2026-12-03T00:00:00Z"}`+"\n"+
+			`{"type":"admit","send":7,"at":"2026-12-03T00:00:01Z"}`+"\n"+
+			`{"type":"settle","send":`), 0o600)) // a torn final line: its write never returned
+	proxyAddr := budgetProxy(t, "restart", ledger, 200_000, 100_000, 1, "")
+
+	r := receiptFor(t, "restart")
+	require.Equal(t, sendbudget.StateUnknown, r.Sends[0].State)
+	require.Equal(t, "proxy_restarted", r.Sends[0].Reason)
+	require.EqualValues(t, 100_000, r.UnknownMicros)
+
+	require.Equal(t, 200, send(proxyAddr, up.URL, "").status)
+	r = receiptFor(t, "restart")
+	require.EqualValues(t, 8, r.Sends[1].Send, "numbering continues after the restart")
+	raw, err := os.ReadFile(ledger)
+	require.NoError(t, err)
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		require.True(t, json.Valid([]byte(line)), line)
+	}
+}
+
+func TestSendBudget_AReloadSharesTheAuthorizationAndNeverGrantsNewAuthority(t *testing.T) {
+	up := newModelUpstream(t, 1000, 200, 500)
+	ledger := filepath.Join(t.TempDir(), "a.jsonl")
+	first := budgetProxy(t, "replay", ledger, sendCost, 100_000, 1, "")
+	require.Equal(t, 200, send(first, up.URL, "").status)
+
+	// The same authorization configured again, as a reload or a replayed create builds it.
+	again := budgetProxy(t, "replay", ledger, sendCost, 100_000, 1, "")
+	require.Equal(t, http.StatusForbidden, send(again, up.URL, "").status)
+
+	// Other terms under the same authorization fence it instead of starting a budget.
+	changed := budgetProxy(t, "replay-terms", filepath.Join(t.TempDir(), "b.jsonl"), 10*sendCost, 100_000, 1, "")
+	require.Equal(t, 200, send(changed, up.URL, "").status)
+	wider := budgetProxy(t, "replay-terms", filepath.Join(t.TempDir(), "b.jsonl"), 100*sendCost, 100_000, 1, "")
+	require.Equal(t, http.StatusForbidden, send(wider, up.URL, "").status)
+	require.Equal(t, "terms_changed", receiptFor(t, "replay-terms").FenceReason)
+	require.EqualValues(t, 2, up.received.Load())
+}
+
+func TestSendBudget_TheCallersFenceIsPermanent(t *testing.T) {
+	up := newModelUpstream(t, 1000, 200, 500)
+	ledger := filepath.Join(t.TempDir(), "a.jsonl")
+	budgetProxy(t, "caller-fence", ledger, 1_000_000, 100_000, 1, "    fenced: true")
+	proxyAddr := budgetProxy(t, "caller-fence", ledger, 1_000_000, 100_000, 1, "")
+	require.Equal(t, http.StatusForbidden, send(proxyAddr, up.URL, "").status)
+	r := receiptFor(t, "caller-fence")
+	require.Equal(t, "caller", r.FenceReason)
+	require.True(t, r.Quiescent)
+	require.Zero(t, up.received.Load())
+}

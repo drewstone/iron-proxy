@@ -96,6 +96,11 @@ type TransformContext struct {
 	// `request_body_truncated`. nil when no body_capture rule matched.
 	BodyCapture BodyCapture
 
+	// Upstream lists the observers a request transform attached to follow
+	// this request's upstream exchange (see UpstreamObserver). The proxy
+	// reports to each one; nil when no transform needs the outcome.
+	Upstream []UpstreamObserver
+
 	// annotations is written by transforms via Annotate and read by the pipeline
 	// to build TransformTrace. Not exported — transforms use the Annotate method.
 	annotations map[string]any
@@ -202,6 +207,21 @@ type BodyCapture interface {
 	// RequestBodyTruncated reports whether the captured RequestBody was
 	// truncated to fit the transform's configured cap.
 	RequestBodyTruncated() bool
+}
+
+// UpstreamObserver follows one upstream exchange that a request transform
+// admitted. A transform that must know whether a request could have reached
+// the upstream, such as one that counts billable sends, attaches itself to
+// TransformContext.Upstream. The proxy calls WroteRequest once the whole
+// request has been written upstream, Failed when the exchange ends without a
+// response that the proxy relays (before the proxy answers the client), and
+// Done exactly once when the request handler returns, on every path.
+// Implementations must be safe to call from the request goroutine and from
+// net/http's transport goroutines.
+type UpstreamObserver interface {
+	WroteRequest()
+	Failed()
+	Done()
 }
 
 // TransformTrace records what a single transform did.
