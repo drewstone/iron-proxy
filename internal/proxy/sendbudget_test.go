@@ -146,13 +146,21 @@ func receiptFor(t *testing.T, authorization string) sendbudget.Receipt {
 	return sendbudget.Receipt{}
 }
 
+// authorizations are process-wide, so each run of a test names its own.
+var authorizationRun atomic.Int64
+
+func authorizationID(name string) string {
+	return fmt.Sprintf("%s-%d", name, authorizationRun.Add(1))
+}
+
 // One send costs (1000-200)*1 + 200*0.1 + 500*2 = 1820 micro-USD.
 const sendCost = 1820
 
 func TestSendBudget_SequentialStepsStopAtTheCrossingSend(t *testing.T) {
 	up := newModelUpstream(t, 1000, 200, 500)
 	ledger := filepath.Join(t.TempDir(), "a.jsonl")
-	proxyAddr := budgetProxy(t, "seq-crossing", ledger, 3*sendCost+1, 100_000, 1, "")
+	id := authorizationID("seq-crossing")
+	proxyAddr := budgetProxy(t, id, ledger, 3*sendCost+1, 100_000, 1, "")
 
 	var statuses []int
 	for i := 0; i < 6; i++ {
@@ -167,7 +175,7 @@ func TestSendBudget_SequentialStepsStopAtTheCrossingSend(t *testing.T) {
 	require.Equal(t, []int{200, 200, 200, 200, 403, 403}, statuses)
 	require.EqualValues(t, 4, up.received.Load())
 
-	r := receiptFor(t, "seq-crossing")
+	r := receiptFor(t, id)
 	require.True(t, r.Fenced)
 	require.True(t, r.Quiescent)
 	require.Equal(t, "limit", r.FenceReason)
@@ -184,7 +192,8 @@ func TestSendBudget_SequentialStepsStopAtTheCrossingSend(t *testing.T) {
 func TestSendBudget_ChildRacingTheCutoffIsTheOnlyOutstandingSend(t *testing.T) {
 	up := newModelUpstream(t, 1000, 200, 500)
 	ledger := filepath.Join(t.TempDir(), "a.jsonl")
-	proxyAddr := budgetProxy(t, "child-race", ledger, sendCost, 100_000, 2, "")
+	id := authorizationID("child-race")
+	proxyAddr := budgetProxy(t, id, ledger, sendCost, 100_000, 2, "")
 
 	child := up.gate("child")
 	childDone := make(chan sendResult, 1)
@@ -198,7 +207,7 @@ func TestSendBudget_ChildRacingTheCutoffIsTheOnlyOutstandingSend(t *testing.T) {
 	require.Equal(t, "parent", <-up.arrived)
 	waiting := make(chan sendResult, 1)
 	go func() { waiting <- send(proxyAddr, up.URL, "") }()
-	require.Eventually(t, func() bool { return receiptFor(t, "child-race").InFlight == 2 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return receiptFor(t, id).InFlight == 2 }, 5*time.Second, 10*time.Millisecond)
 
 	// The parent's step settles and crosses the limit while the child is still in flight.
 	close(parent)
@@ -207,14 +216,14 @@ func TestSendBudget_ChildRacingTheCutoffIsTheOnlyOutstandingSend(t *testing.T) {
 	require.Equal(t, http.StatusForbidden, waited.status, "the waiting request is refused once the crossing settles")
 	require.Equal(t, http.StatusForbidden, send(proxyAddr, up.URL, "").status, "an automatic next step after the crossing is refused")
 
-	r := receiptFor(t, "child-race")
+	r := receiptFor(t, id)
 	require.True(t, r.Fenced)
 	require.False(t, r.Quiescent, "the child admitted before the crossing is still outstanding")
 	require.Equal(t, 1, r.InFlight)
 
 	close(child)
 	require.Equal(t, 200, (<-childDone).status)
-	r = receiptFor(t, "child-race")
+	r = receiptFor(t, id)
 	require.True(t, r.Quiescent)
 	require.EqualValues(t, 2, up.received.Load())
 	// From the crossing send through quiescence: the crossing send and one child, max_in_flight = 2.
@@ -226,7 +235,8 @@ func TestSendBudget_ChildRacingTheCutoffIsTheOnlyOutstandingSend(t *testing.T) {
 func TestSendBudget_AmbiguousFailureKeepsItsLiabilityAndTheRetryIsAdmitted(t *testing.T) {
 	up := newModelUpstream(t, 1000, 200, 500)
 	ledger := filepath.Join(t.TempDir(), "a.jsonl")
-	proxyAddr := budgetProxy(t, "ambiguous-retry", ledger, 1_000_000, 50_000, 1, "")
+	id := authorizationID("ambiguous-retry")
+	proxyAddr := budgetProxy(t, id, ledger, 1_000_000, 50_000, 1, "")
 
 	dropped := send(proxyAddr, up.URL, "drop")
 	require.NoError(t, dropped.err)
@@ -234,7 +244,7 @@ func TestSendBudget_AmbiguousFailureKeepsItsLiabilityAndTheRetryIsAdmitted(t *te
 	retried := send(proxyAddr, up.URL, "")
 	require.Equal(t, 200, retried.status)
 
-	r := receiptFor(t, "ambiguous-retry")
+	r := receiptFor(t, id)
 	require.Len(t, r.Sends, 2)
 	require.Equal(t, sendbudget.StateUnknown, r.Sends[0].State, "a request the upstream received without answering stays unknown")
 	require.EqualValues(t, 50_000, r.Sends[0].CostMicros)
@@ -246,17 +256,19 @@ func TestSendBudget_AmbiguousFailureKeepsItsLiabilityAndTheRetryIsAdmitted(t *te
 
 func TestSendBudget_AmbiguousFailuresAloneReachTheLimit(t *testing.T) {
 	up := newModelUpstream(t, 1000, 200, 500)
-	proxyAddr := budgetProxy(t, "ambiguous-limit", filepath.Join(t.TempDir(), "a.jsonl"), 100_000, 50_000, 1, "")
+	id := authorizationID("ambiguous-limit")
+	proxyAddr := budgetProxy(t, id, filepath.Join(t.TempDir(), "a.jsonl"), 100_000, 50_000, 1, "")
 	for i := 0; i < 2; i++ {
 		require.Equal(t, http.StatusBadGateway, send(proxyAddr, up.URL, "drop").status)
 	}
 	require.Equal(t, http.StatusForbidden, send(proxyAddr, up.URL, "").status)
 	require.EqualValues(t, 2, up.received.Load())
-	require.EqualValues(t, 2, receiptFor(t, "ambiguous-limit").CrossingSend)
+	require.EqualValues(t, 2, receiptFor(t, id).CrossingSend)
 }
 
 func TestSendBudget_ARequestThatNeverLeftCostsNothing(t *testing.T) {
-	proxyAddr := budgetProxy(t, "not-sent", filepath.Join(t.TempDir(), "a.jsonl"), sendCost, 100_000, 1, "")
+	id := authorizationID("not-sent")
+	proxyAddr := budgetProxy(t, id, filepath.Join(t.TempDir(), "a.jsonl"), sendCost, 100_000, 1, "")
 	dead, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	addr := dead.Addr().String()
@@ -264,7 +276,7 @@ func TestSendBudget_ARequestThatNeverLeftCostsNothing(t *testing.T) {
 
 	r := send(proxyAddr, "http://"+addr, "")
 	require.Equal(t, http.StatusBadGateway, r.status)
-	receipt := receiptFor(t, "not-sent")
+	receipt := receiptFor(t, id)
 	require.Len(t, receipt.Sends, 1)
 	require.Equal(t, sendbudget.StateNotSent, receipt.Sends[0].State)
 	require.False(t, receipt.Fenced)
@@ -282,7 +294,8 @@ func TestSendBudget_ClientCancelMidStreamIsUnknown(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 	t.Cleanup(func() { close(release) })
-	proxyAddr := budgetProxy(t, "cancel-mid-stream", filepath.Join(t.TempDir(), "a.jsonl"), 1_000_000, 70_000, 1, "")
+	id := authorizationID("cancel-mid-stream")
+	proxyAddr := budgetProxy(t, id, filepath.Join(t.TempDir(), "a.jsonl"), 1_000_000, 70_000, 1, "")
 
 	ctx, cancel := context.WithCancel(context.Background())
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, fmt.Sprintf("http://%s/api/coding/paas/v4/chat/completions", proxyAddr), strings.NewReader("{}"))
@@ -296,8 +309,8 @@ func TestSendBudget_ClientCancelMidStreamIsUnknown(t *testing.T) {
 	cancel()
 	_ = resp.Body.Close() // the cancel is the point
 
-	require.Eventually(t, func() bool { return receiptFor(t, "cancel-mid-stream").InFlight == 0 }, 5*time.Second, 10*time.Millisecond)
-	r := receiptFor(t, "cancel-mid-stream")
+	require.Eventually(t, func() bool { return receiptFor(t, id).InFlight == 0 }, 5*time.Second, 10*time.Millisecond)
+	r := receiptFor(t, id)
 	require.Equal(t, sendbudget.StateUnknown, r.Sends[0].State)
 	require.EqualValues(t, 70_000, r.UnknownMicros)
 }
@@ -305,21 +318,22 @@ func TestSendBudget_ClientCancelMidStreamIsUnknown(t *testing.T) {
 func TestSendBudget_ARestartKeepsTheLedgerAndChargesAnUnsettledSend(t *testing.T) {
 	up := newModelUpstream(t, 1000, 200, 500)
 	ledger := filepath.Join(t.TempDir(), "a.jsonl")
+	id := authorizationID("restart")
 	// The ledger a process left when it stopped after admitting send 7 and before settling it.
 	terms := `{"limit_micros":200000,"unknown_send_micros":100000,"max_in_flight":1,"models":{"glm-5.3-flash":{"input":1000000,"cached_input":100000,"output":2000000}}}`
 	require.NoError(t, os.WriteFile(ledger, []byte(
-		`{"type":"open","authorization":"restart","terms":`+terms+`,"at":"2026-12-03T00:00:00Z"}`+"\n"+
+		`{"type":"open","authorization":"`+id+`","terms":`+terms+`,"at":"2026-12-03T00:00:00Z"}`+"\n"+
 			`{"type":"admit","send":7,"at":"2026-12-03T00:00:01Z"}`+"\n"+
 			`{"type":"settle","send":`), 0o600)) // a torn final line: its write never returned
-	proxyAddr := budgetProxy(t, "restart", ledger, 200_000, 100_000, 1, "")
+	proxyAddr := budgetProxy(t, id, ledger, 200_000, 100_000, 1, "")
 
-	r := receiptFor(t, "restart")
+	r := receiptFor(t, id)
 	require.Equal(t, sendbudget.StateUnknown, r.Sends[0].State)
 	require.Equal(t, "proxy_restarted", r.Sends[0].Reason)
 	require.EqualValues(t, 100_000, r.UnknownMicros)
 
 	require.Equal(t, 200, send(proxyAddr, up.URL, "").status)
-	r = receiptFor(t, "restart")
+	r = receiptFor(t, id)
 	require.EqualValues(t, 8, r.Sends[1].Send, "numbering continues after the restart")
 	raw, err := os.ReadFile(ledger)
 	require.NoError(t, err)
@@ -331,29 +345,32 @@ func TestSendBudget_ARestartKeepsTheLedgerAndChargesAnUnsettledSend(t *testing.T
 func TestSendBudget_AReloadSharesTheAuthorizationAndNeverGrantsNewAuthority(t *testing.T) {
 	up := newModelUpstream(t, 1000, 200, 500)
 	ledger := filepath.Join(t.TempDir(), "a.jsonl")
-	first := budgetProxy(t, "replay", ledger, sendCost, 100_000, 1, "")
+	id := authorizationID("replay")
+	first := budgetProxy(t, id, ledger, sendCost, 100_000, 1, "")
 	require.Equal(t, 200, send(first, up.URL, "").status)
 
 	// The same authorization configured again, as a reload or a replayed create builds it.
-	again := budgetProxy(t, "replay", ledger, sendCost, 100_000, 1, "")
+	again := budgetProxy(t, id, ledger, sendCost, 100_000, 1, "")
 	require.Equal(t, http.StatusForbidden, send(again, up.URL, "").status)
 
 	// Other terms under the same authorization fence it instead of starting a budget.
-	changed := budgetProxy(t, "replay-terms", filepath.Join(t.TempDir(), "b.jsonl"), 10*sendCost, 100_000, 1, "")
+	termsID := authorizationID("replay-terms")
+	changed := budgetProxy(t, termsID, filepath.Join(t.TempDir(), "b.jsonl"), 10*sendCost, 100_000, 1, "")
 	require.Equal(t, 200, send(changed, up.URL, "").status)
-	wider := budgetProxy(t, "replay-terms", filepath.Join(t.TempDir(), "b.jsonl"), 100*sendCost, 100_000, 1, "")
+	wider := budgetProxy(t, termsID, filepath.Join(t.TempDir(), "b.jsonl"), 100*sendCost, 100_000, 1, "")
 	require.Equal(t, http.StatusForbidden, send(wider, up.URL, "").status)
-	require.Equal(t, "terms_changed", receiptFor(t, "replay-terms").FenceReason)
+	require.Equal(t, "terms_changed", receiptFor(t, termsID).FenceReason)
 	require.EqualValues(t, 2, up.received.Load())
 }
 
 func TestSendBudget_TheCallersFenceIsPermanent(t *testing.T) {
 	up := newModelUpstream(t, 1000, 200, 500)
 	ledger := filepath.Join(t.TempDir(), "a.jsonl")
-	budgetProxy(t, "caller-fence", ledger, 1_000_000, 100_000, 1, "    fenced: true")
-	proxyAddr := budgetProxy(t, "caller-fence", ledger, 1_000_000, 100_000, 1, "")
+	id := authorizationID("caller-fence")
+	budgetProxy(t, id, ledger, 1_000_000, 100_000, 1, "    fenced: true")
+	proxyAddr := budgetProxy(t, id, ledger, 1_000_000, 100_000, 1, "")
 	require.Equal(t, http.StatusForbidden, send(proxyAddr, up.URL, "").status)
-	r := receiptFor(t, "caller-fence")
+	r := receiptFor(t, id)
 	require.Equal(t, "caller", r.FenceReason)
 	require.True(t, r.Quiescent)
 	require.Zero(t, up.received.Load())
@@ -376,7 +393,8 @@ func TestSendBudget_TheCrossingSettlesBeforeTheClientReadsDone(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 	t.Cleanup(func() { close(hold) }) // runs first: the held handler returns before Close waits on it
-	proxyAddr := budgetProxy(t, "settle-before-done", filepath.Join(t.TempDir(), "a.jsonl"), sendCost, 100_000, 2, "")
+	id := authorizationID("settle-before-done")
+	proxyAddr := budgetProxy(t, id, filepath.Join(t.TempDir(), "a.jsonl"), sendCost, 100_000, 2, "")
 
 	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/coding/paas/v4/chat/completions", proxyAddr), strings.NewReader("{}"))
 	require.NoError(t, err)
@@ -395,7 +413,7 @@ func TestSendBudget_TheCrossingSettlesBeforeTheClientReadsDone(t *testing.T) {
 	// The first response's body has not ended, and a slot is free; only the settled crossing refuses.
 	require.Equal(t, http.StatusForbidden, send(proxyAddr, upstream.URL, "").status)
 	require.EqualValues(t, 1, received.Load())
-	require.Equal(t, sendbudget.StateSettled, receiptFor(t, "settle-before-done").Sends[0].State)
+	require.Equal(t, sendbudget.StateSettled, receiptFor(t, id).Sends[0].State)
 }
 
 // A JSON response is held whole and settled before its first byte reaches the client.
@@ -408,13 +426,14 @@ func TestSendBudget_AJSONResponseSettlesBeforeItIsReleased(t *testing.T) {
 		_, _ = fmt.Fprint(w, `{"model":"glm-5.3-flash","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":1000,"completion_tokens":500,"prompt_tokens_details":{"cached_tokens":200}}}`)
 	}))
 	t.Cleanup(upstream.Close)
-	proxyAddr := budgetProxy(t, "json-settles", filepath.Join(t.TempDir(), "a.jsonl"), sendCost, 100_000, 1, "")
+	id := authorizationID("json-settles")
+	proxyAddr := budgetProxy(t, id, filepath.Join(t.TempDir(), "a.jsonl"), sendCost, 100_000, 1, "")
 
 	first := send(proxyAddr, upstream.URL, "")
 	require.Equal(t, 200, first.status)
 	require.Contains(t, first.body, `"content":"ok"`)
 	require.Equal(t, http.StatusForbidden, send(proxyAddr, upstream.URL, "").status)
-	r := receiptFor(t, "json-settles")
+	r := receiptFor(t, id)
 	require.EqualValues(t, sendCost, r.ProvenMicros)
 	require.EqualValues(t, 1, r.CrossingSend)
 	require.EqualValues(t, 1, received.Load())
