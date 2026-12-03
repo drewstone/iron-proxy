@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // ReloadFunc rebuilds the running pipeline from the on-disk config. ctx is
@@ -54,7 +55,15 @@ type Options struct {
 	// SyncNow requests an immediate control-plane sync. Managed mode only;
 	// nil disables /v1/sync.
 	SyncNow func()
-	Logger  *slog.Logger
+	// SendBudgets returns every send-budget receipt the process holds; nil
+	// disables /v1/send-budgets.
+	SendBudgets func() any
+	// FenceSendBudget is the caller's stop for one authorization: it fences
+	// it, waits until no send is in flight or ctx ends, and returns its
+	// receipt. found is false for an authorization the process does not hold;
+	// err reports a fence its ledger could not record.
+	FenceSendBudget func(ctx context.Context, authorization string) (receipt any, found bool, err error)
+	Logger          *slog.Logger
 
 	// Ctx is the process-scoped context passed to Reload. It must outlive
 	// individual HTTP requests so a client disconnect cannot abort a reload
@@ -70,6 +79,8 @@ type Server struct {
 	reload  ReloadFunc
 	status  func() any
 	syncNow func()
+	budgets func() any
+	fence   func(context.Context, string) (any, bool, error)
 	logger  *slog.Logger
 	ctx     context.Context
 }
@@ -87,12 +98,16 @@ func New(opts Options) *Server {
 		reload:  opts.Reload,
 		status:  opts.Status,
 		syncNow: opts.SyncNow,
+		budgets: opts.SendBudgets,
+		fence:   opts.FenceSendBudget,
 		logger:  opts.Logger,
 		ctx:     ctx,
 	}
 	mux.HandleFunc("/v1/reload", s.handleReload)
 	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/sync", s.handleSync)
+	mux.HandleFunc("/v1/send-budgets", s.handleSendBudgets)
+	mux.HandleFunc("/v1/send-budgets/fence", s.handleFenceSendBudget)
 	s.server = &http.Server{
 		Addr:    opts.Addr,
 		Handler: mux,
@@ -187,6 +202,72 @@ func (s *Server) handleSync(w http.ResponseWriter, r *http.Request) {
 	}
 	s.syncNow()
 	writeJSON(w, http.StatusAccepted, statusResponse{Status: "sync requested"})
+}
+
+// handleSendBudgets serves every send-budget receipt the process holds.
+func (s *Server) handleSendBudgets(w http.ResponseWriter, r *http.Request) {
+	if !s.authorize(r) {
+		writeJSON(w, http.StatusUnauthorized, errorResponse{Error: "unauthorized"})
+		return
+	}
+	if r.Method != http.MethodGet {
+		w.Header().Set("Allow", http.MethodGet)
+		writeJSON(w, http.StatusMethodNotAllowed, errorResponse{Error: "method not allowed"})
+		return
+	}
+	if s.budgets == nil {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "send budgets are unavailable"})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"budgets": s.budgets()})
+}
+
+// maxFenceWait bounds how long one fence call waits for in-flight sends.
+const maxFenceWait = 60 * time.Second
+
+type fenceRequest struct {
+	Authorization string `json:"authorization"`
+	WaitMS        int64  `json:"wait_ms"`
+}
+
+// handleFenceSendBudget fences one authorization and answers with its
+// receipt once no send is in flight, or when the requested wait ends; the
+// receipt's quiescent field says which. A fence the ledger could not record
+// answers 503 with the receipt, and the caller fences again.
+func (s *Server) handleFenceSendBudget(w http.ResponseWriter, r *http.Request) {
+	if !s.authorize(r) {
+		writeJSON(w, http.StatusUnauthorized, errorResponse{Error: "unauthorized"})
+		return
+	}
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", http.MethodPost)
+		writeJSON(w, http.StatusMethodNotAllowed, errorResponse{Error: "method not allowed"})
+		return
+	}
+	if s.fence == nil {
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "send budgets are unavailable"})
+		return
+	}
+	var req fenceRequest
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil || req.Authorization == "" || req.WaitMS < 0 {
+		writeJSON(w, http.StatusBadRequest, errorResponse{Error: "body must be {\"authorization\": <id>, \"wait_ms\": <non-negative>}"})
+		return
+	}
+	wait := min(time.Duration(req.WaitMS)*time.Millisecond, maxFenceWait)
+	ctx, cancel := context.WithTimeout(r.Context(), wait)
+	defer cancel()
+	receipt, found, err := s.fence(ctx, req.Authorization)
+	switch {
+	case !found:
+		writeJSON(w, http.StatusNotFound, errorResponse{Error: "no such authorization"})
+	case err != nil:
+		s.logger.Error("send budget fence not recorded", slog.String("authorization", req.Authorization), slog.String("error", err.Error()))
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"error": "fence not recorded", "receipt": receipt})
+	default:
+		writeJSON(w, http.StatusOK, receipt)
+	}
 }
 
 func (s *Server) authorize(r *http.Request) bool {

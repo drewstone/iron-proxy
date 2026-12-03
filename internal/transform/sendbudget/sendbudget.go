@@ -47,6 +47,9 @@ type budgetConfig struct {
 	// Fenced is the caller's stop: the authorization admits no further send.
 	// A fence is permanent; a later config without it does not lift it.
 	Fenced bool `yaml:"fenced"`
+	// LedgerMustExist says this authorization was opened before, so a missing
+	// ledger fences it (ledger_missing) instead of starting a fresh budget.
+	LedgerMustExist bool `yaml:"ledger_must_exist"`
 }
 
 type config struct {
@@ -111,9 +114,9 @@ func newFromConfig(c config, now func() time.Time) (*SendBudget, error) {
 			return nil, fmt.Errorf("%s: ledger must be an absolute path", prefix)
 		}
 		terms := Terms{LimitMicros: b.LimitMicros, UnknownSendMicros: b.UnknownSendMicros, MaxInFlight: b.MaxInFlight, Models: models}
-		a := openAccount(b.Authorization, b.Ledger, terms, now)
+		a := openAccount(b.Authorization, b.Ledger, terms, b.LedgerMustExist, now)
 		if b.Fenced {
-			a.fence("caller")
+			_ = a.fence("caller") // the config keeps this fence, so every rebuild applies it again
 		}
 		out.budgets = append(out.budgets, budget{rules: rules, account: a})
 	}
@@ -275,6 +278,7 @@ func refuse(tctx *transform.TransformContext, req *http.Request, a *account, rea
 		"limit_micros":   r.Terms.LimitMicros,
 		"spent_micros":   r.ProvenMicros + r.UnknownMicros,
 		"unknown_micros": r.UnknownMicros,
+		"fence_reason":   r.FenceReason,
 		"policy":         "send_budget",
 		"nextStep":       "This sandbox's model spending authorization admits no further request; the caller reads its receipt.",
 	})

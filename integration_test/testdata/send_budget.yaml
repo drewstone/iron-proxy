@@ -1,0 +1,46 @@
+dns:
+  proxy_ip: "127.0.0.1"
+  listen: "127.0.0.1:0"
+  upstream_resolver: "{{.TestDNSAddr}}"
+
+proxy:
+  http_listen: "127.0.0.1:0"
+  https_listen: "127.0.0.1:0"
+  max_request_body_bytes: 1048576
+  upstream_deny_cidrs: []
+
+tls:
+  ca_cert: tmp/ca.crt
+  ca_key: tmp/ca.key
+
+transforms:
+  - name: allowlist
+    config:
+      domains:
+        - "host-a.test"
+
+  - name: send_budget
+    config:
+      budgets:
+        - authorization: "itest-authorization"
+          rules:
+            - host: "host-a.test"
+              methods: ["POST"]
+              paths: ["/api/coding/paas/v4/*"]
+          limit_micros: 3000
+          unknown_send_micros: 5000
+          max_in_flight: 1
+          ledger: "{{.Ledger}}"
+          ledger_must_exist: {{.MustExist}}
+          models:
+            glm-5.3-flash: {input: 1000000, cached_input: 100000, output: 2000000}
+
+management:
+  listen: "127.0.0.1:0"
+  api_key_env: IRON_SEND_BUDGET_ITEST_API_KEY
+
+metrics:
+  listen: "127.0.0.1:0"
+
+log:
+  level: info

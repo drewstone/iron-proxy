@@ -126,6 +126,8 @@ type account struct {
 	fenced   bool
 	reason   string
 	crossing int64
+	// fenceRecorded is false while a fence the ledger should hold is not yet written.
+	fenceRecorded bool
 }
 
 var (
@@ -133,22 +135,27 @@ var (
 	registry   = map[string]*account{}
 )
 
+// errLedgerMissing fences an authorization whose ledger had to exist already.
+var errLedgerMissing = errors.New("ledger_missing")
+
 // openAccount returns the process's account for id, opening its ledger on
-// first use. A ledger it cannot read, or one written under other terms,
-// fences the account: the route refuses every send instead of starting a
-// fresh budget.
-func openAccount(id, ledgerPath string, terms Terms, now func() time.Time) *account {
+// first use. A ledger it cannot read, one written under other terms, or a
+// missing ledger that mustExist says was opened before, fences the account:
+// the route refuses every send instead of starting a fresh budget.
+func openAccount(id, ledgerPath string, terms Terms, mustExist bool, now func() time.Time) *account {
 	registryMu.Lock()
 	defer registryMu.Unlock()
 	if a, ok := registry[id]; ok {
 		if !a.terms.equal(terms) {
-			a.fence("terms_changed")
+			_ = a.fence("terms_changed") // the fence holds in memory; the restarted process refuses the changed terms again
 		}
 		return a
 	}
 	a := &account{id: id, terms: terms, now: now, changed: make(chan struct{}), next: 1, sends: map[int64]*SendReceipt{}}
-	if err := a.load(ledgerPath); err != nil {
-		a.fenced, a.reason = true, "ledger_unavailable: "+err.Error()
+	if err := a.load(ledgerPath, mustExist); errors.Is(err, errLedgerMissing) {
+		a.fenced, a.reason, a.fenceRecorded = true, errLedgerMissing.Error(), true
+	} else if err != nil {
+		a.fenced, a.reason, a.fenceRecorded = true, "ledger_unavailable: "+err.Error(), true
 	}
 	registry[id] = a
 	return a
@@ -159,12 +166,16 @@ func openAccount(id, ledgerPath string, terms Terms, now func() time.Time) *acco
 // torn final line is a record whose write never returned: an admission whose
 // write never returned never released its request, so dropping the line loses
 // no send.
-func (a *account) load(path string) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-		return err
-	}
+func (a *account) load(path string, mustExist bool) error {
 	data, err := os.ReadFile(path)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) {
+		if mustExist {
+			return errLedgerMissing
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return err
+		}
+	} else if err != nil {
 		return err
 	}
 	complete := bytes.LastIndexByte(data, '\n') + 1
@@ -215,7 +226,7 @@ func (a *account) load(path string) error {
 			a.applySettle(s, &r)
 			a.inFlight--
 		case "fence":
-			a.fenced, a.reason = true, r.Reason
+			a.fenced, a.reason, a.fenceRecorded = true, r.Reason, true
 			if r.Send > 0 {
 				a.crossing = r.Send
 			}
@@ -271,7 +282,7 @@ func (a *account) admit(ctx context.Context) (*SendReceipt, error) {
 	for {
 		a.mu.Lock()
 		if !a.fenced && a.spent() >= a.terms.LimitMicros {
-			a.fenceLocked("limit", 0)
+			_ = a.fenceLocked("limit", 0) // see fenceLocked: a lost limit line fences again after a replay
 		}
 		if a.fenced {
 			a.mu.Unlock()
@@ -331,7 +342,7 @@ func (a *account) settleLocked(s *SendReceipt, state string, status int, model s
 	a.applySettle(s, r)
 	a.inFlight--
 	if !a.fenced && a.spent() >= a.terms.LimitMicros {
-		a.fenceLocked("limit", s.Send)
+		_ = a.fenceLocked("limit", s.Send) // see fenceLocked: a lost limit line fences again after a replay
 	}
 	a.signal()
 }
@@ -361,20 +372,61 @@ func (a *account) price(model string, usage *Usage) (int64, bool) {
 	return (units + 999_999) / 1_000_000, true
 }
 
-func (a *account) fence(reason string) {
+// fence stops the account admitting sends. It reports a fence the open ledger
+// could not record, retrying the write of an earlier unrecorded one.
+func (a *account) fence(reason string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if !a.fenced {
-		a.fenceLocked(reason, 0)
+		return a.fenceLocked(reason, 0)
 	}
+	if !a.fenceRecorded {
+		if err := a.appendRecord(&record{Type: "fence", Reason: a.reason, Send: a.crossing}); err != nil {
+			return err
+		}
+		a.fenceRecorded = true
+	}
+	return nil
 }
 
-func (a *account) fenceLocked(reason string, crossing int64) {
+// fenceLocked fences the account in memory at once and records the fence. A
+// limit fence whose line is lost fences again at the next admission after a
+// restart, because the replayed spend still reaches the limit; a caller's
+// fence that is not recorded is reported, so the caller can fence again.
+func (a *account) fenceLocked(reason string, crossing int64) error {
 	a.fenced, a.reason, a.crossing = true, reason, crossing
-	// A lost fence line is recovered: a spent limit fences again at the next
-	// admission, and the host keeps a caller's fence in every config it writes.
-	_ = a.appendRecord(&record{Type: "fence", Reason: reason, Send: crossing}) // see above
+	err := a.appendRecord(&record{Type: "fence", Reason: reason, Send: crossing})
+	a.fenceRecorded = err == nil
 	a.signal()
+	return err
+}
+
+// Fence is the caller's stop for an authorization this process holds: it
+// admits no further send, durably, and Fence then waits until no send is in
+// flight or ctx ends. found is false when no config of this process named
+// the authorization; err reports a fence the ledger could not record.
+func Fence(ctx context.Context, id string) (r Receipt, found bool, err error) {
+	registryMu.Lock()
+	a := registry[id]
+	registryMu.Unlock()
+	if a == nil {
+		return Receipt{}, false, nil
+	}
+	err = a.fence("caller")
+	for {
+		a.mu.Lock()
+		quiet, wait := a.inFlight == 0, a.changed
+		a.mu.Unlock()
+		if quiet {
+			break
+		}
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return a.receipt(), true, err
+		}
+	}
+	return a.receipt(), true, err
 }
 
 func (a *account) sortedSends() []*SendReceipt {

@@ -325,7 +325,8 @@ func TestSendBudget_ARestartKeepsTheLedgerAndChargesAnUnsettledSend(t *testing.T
 		`{"type":"open","authorization":"`+id+`","terms":`+terms+`,"at":"2026-12-03T00:00:00Z"}`+"\n"+
 			`{"type":"admit","send":7,"at":"2026-12-03T00:00:01Z"}`+"\n"+
 			`{"type":"settle","send":`), 0o600)) // a torn final line: its write never returned
-	proxyAddr := budgetProxy(t, id, ledger, 200_000, 100_000, 1, "")
+	// A later proxy for the same authorization requires the ledger it continues.
+	proxyAddr := budgetProxy(t, id, ledger, 200_000, 100_000, 1, "    ledger_must_exist: true")
 
 	r := receiptFor(t, id)
 	require.Equal(t, sendbudget.StateUnknown, r.Sends[0].State)
@@ -437,4 +438,74 @@ func TestSendBudget_AJSONResponseSettlesBeforeItIsReleased(t *testing.T) {
 	require.EqualValues(t, sendCost, r.ProvenMicros)
 	require.EqualValues(t, 1, r.CrossingSend)
 	require.EqualValues(t, 1, received.Load())
+}
+
+// The caller's stop fences at once, then certifies the send still outstanding:
+// Fence returns only when that send has settled, and the receipt says so.
+func TestSendBudget_ACallerFenceCertifiesTheOutstandingSend(t *testing.T) {
+	up := newModelUpstream(t, 1000, 200, 500)
+	id := authorizationID("caller-close")
+	proxyAddr := budgetProxy(t, id, filepath.Join(t.TempDir(), "a.jsonl"), 1_000_000, 100_000, 2, "")
+
+	held := up.gate("held")
+	outstanding := make(chan sendResult, 1)
+	go func() { outstanding <- send(proxyAddr, up.URL, "held") }()
+	require.Equal(t, "held", <-up.arrived)
+
+	type fenced struct {
+		receipt sendbudget.Receipt
+		found   bool
+		err     error
+	}
+	done := make(chan fenced, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		r, found, err := sendbudget.Fence(ctx, id)
+		done <- fenced{r, found, err}
+	}()
+	require.Eventually(t, func() bool { return receiptFor(t, id).Fenced }, 5*time.Second, 5*time.Millisecond)
+	select {
+	case <-done:
+		t.Fatal("the fence certified quiet while a send was in flight")
+	default: // in_flight is 1 until the held send settles, so Fence cannot have returned
+	}
+	refused := send(proxyAddr, up.URL, "")
+	require.Equal(t, http.StatusForbidden, refused.status)
+	require.Contains(t, refused.body, `"fence_reason":"caller"`)
+
+	close(held)
+	require.Equal(t, 200, (<-outstanding).status)
+	got := <-done
+	require.True(t, got.found)
+	require.NoError(t, got.err)
+	require.True(t, got.receipt.Quiescent)
+	require.Equal(t, "caller", got.receipt.FenceReason)
+	require.Len(t, got.receipt.Sends, 1)
+	require.Equal(t, sendbudget.StateSettled, got.receipt.Sends[0].State)
+	require.EqualValues(t, sendCost, got.receipt.ProvenMicros)
+	require.EqualValues(t, 1, up.received.Load())
+
+	_, found, err := sendbudget.Fence(context.Background(), "no-such-authorization")
+	require.False(t, found)
+	require.NoError(t, err)
+}
+
+// An authorization opened before, whose ledger this host no longer holds,
+// never starts a fresh budget: the route stays fenced and nothing leaves.
+func TestSendBudget_AContinuedAuthorizationWithoutItsLedgerStaysFenced(t *testing.T) {
+	up := newModelUpstream(t, 1000, 200, 500)
+	id := authorizationID("ledger-missing")
+	ledger := filepath.Join(t.TempDir(), "gone", "a.jsonl")
+	proxyAddr := budgetProxy(t, id, ledger, 1_000_000, 100_000, 1, "    ledger_must_exist: true")
+
+	refused := send(proxyAddr, up.URL, "")
+	require.Equal(t, http.StatusForbidden, refused.status)
+	require.Contains(t, refused.body, `"fence_reason":"ledger_missing"`)
+	require.EqualValues(t, 0, up.received.Load())
+	_, err := os.Stat(ledger)
+	require.ErrorIs(t, err, os.ErrNotExist)
+	r := receiptFor(t, id)
+	require.True(t, r.Fenced)
+	require.True(t, r.Quiescent)
 }

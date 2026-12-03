@@ -1,0 +1,154 @@
+package integration_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// TestSendBudget boots the built proxy with a send_budget authorization in
+// front of a fake OpenAI-compatible model upstream, spends past the limit,
+// reads and closes the authorization through the management API, then kills
+// and restarts the proxy: the restarted process continues the same ledger,
+// and one whose ledger is gone stays fenced.
+func TestSendBudget(t *testing.T) {
+	tmpDir := t.TempDir()
+	binary := proxyBinary(t)
+	const apiKey = "send-budget-itest-api-key"
+	t.Setenv("IRON_SEND_BUDGET_ITEST_API_KEY", apiKey)
+
+	var received atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body) // the request content does not matter here
+		received.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = fmt.Fprint(w, "data: {\"model\":\"glm-5.3-flash\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"+
+			"data: {\"model\":\"glm-5.3-flash\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500,"+
+			"\"prompt_tokens_details\":{\"cached_tokens\":200}}}\n\ndata: [DONE]\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+	_, port, err := net.SplitHostPort(strings.TrimPrefix(upstream.URL, "http://"))
+	require.NoError(t, err)
+	modelHost := "host-a.test:" + port
+	dnsAddr := startTestDNSResolver(t)
+	ledger := filepath.Join(tmpDir, "send-budget", "itest-authorization.jsonl")
+
+	start := func(mustExist bool) (*proxyInstance, string) {
+		cfg := renderConfig(t, tmpDir, "send_budget.yaml", map[string]any{
+			"TestDNSAddr": dnsAddr, "Ledger": ledger, "MustExist": mustExist,
+		})
+		p := startProxy(t, binary, cfg, nil)
+		return p, p.AddrFor(t, "management server starting")
+	}
+	post := func(p *proxyInstance) (int, string) {
+		req, err := http.NewRequest(http.MethodPost, "http://"+p.HTTPAddr+"/api/coding/paas/v4/chat/completions",
+			strings.NewReader(`{"model":"glm-5.3-flash","stream":true}`))
+		require.NoError(t, err)
+		req.Host = modelHost
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, string(body)
+	}
+	type receipt struct {
+		Authorization string `json:"authorization"`
+		ProvenMicros  int64  `json:"proven_micros"`
+		UnknownMicros int64  `json:"unknown_micros"`
+		Fenced        bool   `json:"fenced"`
+		FenceReason   string `json:"fence_reason"`
+		CrossingSend  int64  `json:"crossing_send"`
+		InFlight      int    `json:"in_flight"`
+		Quiescent     bool   `json:"quiescent"`
+		Sends         []struct {
+			Send  int64  `json:"send"`
+			State string `json:"state"`
+		} `json:"sends"`
+	}
+	management := func(mgmt, method, path, body string) (int, []byte) {
+		req, err := http.NewRequest(method, "http://"+mgmt+path, bytes.NewBufferString(body))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		out, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp.StatusCode, out
+	}
+	receipts := func(mgmt string) []receipt {
+		status, body := management(mgmt, http.MethodGet, "/v1/send-budgets", "")
+		require.Equal(t, http.StatusOK, status, string(body))
+		var out struct {
+			Budgets []receipt `json:"budgets"`
+		}
+		require.NoError(t, json.Unmarshal(body, &out))
+		return out.Budgets
+	}
+
+	p, mgmt := start(false)
+	// Each send costs (1000-200)*1 + 200*0.1 + 500*2 = 1820 micro-USD against a 3000 limit.
+	var statuses []int
+	for range 3 {
+		status, body := post(p)
+		statuses = append(statuses, status)
+		if status == http.StatusForbidden {
+			require.Contains(t, body, `"fence_reason":"limit"`)
+		}
+	}
+	require.Equal(t, []int{200, 200, 403}, statuses)
+	require.EqualValues(t, 2, received.Load())
+
+	got := receipts(mgmt)
+	require.Len(t, got, 1)
+	require.Equal(t, "itest-authorization", got[0].Authorization)
+	require.EqualValues(t, 3640, got[0].ProvenMicros)
+	require.EqualValues(t, 2, got[0].CrossingSend)
+	require.True(t, got[0].Quiescent)
+
+	status, body := management(mgmt, http.MethodPost, "/v1/send-budgets/fence", `{"authorization":"itest-authorization","wait_ms":5000}`)
+	require.Equal(t, http.StatusOK, status, string(body))
+	var closed receipt
+	require.NoError(t, json.Unmarshal(body, &closed))
+	require.True(t, closed.Quiescent)
+	require.Equal(t, "limit", closed.FenceReason) // the first fence's reason stands
+	status, _ = management(mgmt, http.MethodPost, "/v1/send-budgets/fence", `{"authorization":"other","wait_ms":0}`)
+	require.Equal(t, http.StatusNotFound, status)
+
+	// A crash and a restart that continues the authorization keep its spend and fence.
+	require.NoError(t, p.cmd.Process.Kill())
+	_ = p.cmd.Wait() // the kill is the exit being waited for
+	p, mgmt = start(true)
+	got = receipts(mgmt)
+	require.Len(t, got, 1)
+	require.EqualValues(t, 3640, got[0].ProvenMicros)
+	require.True(t, got[0].Fenced)
+	require.Len(t, got[0].Sends, 2)
+	status, _ = post(p)
+	require.Equal(t, http.StatusForbidden, status)
+	require.EqualValues(t, 2, received.Load())
+
+	// A continued authorization whose ledger this host lost never starts afresh.
+	require.NoError(t, p.cmd.Process.Kill())
+	_ = p.cmd.Wait() // as above
+	require.NoError(t, os.Remove(ledger))
+	p, mgmt = start(true)
+	status, body = post(p)
+	require.Equal(t, http.StatusForbidden, status)
+	require.Contains(t, string(body), `"fence_reason":"ledger_missing"`)
+	got = receipts(mgmt)
+	require.Equal(t, "ledger_missing", got[0].FenceReason)
+	require.EqualValues(t, 2, received.Load())
+}

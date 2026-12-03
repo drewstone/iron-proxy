@@ -46,7 +46,7 @@ import (
 	_ "github.com/ironsh/iron-proxy/internal/transform/judge"
 	_ "github.com/ironsh/iron-proxy/internal/transform/oauth"
 	_ "github.com/ironsh/iron-proxy/internal/transform/secrets"
-	_ "github.com/ironsh/iron-proxy/internal/transform/sendbudget"
+	"github.com/ironsh/iron-proxy/internal/transform/sendbudget"
 )
 
 func main() {
@@ -277,10 +277,12 @@ func main() {
 	var mgmtServer *management.Server
 	if cfg.Management.Listen != "" {
 		mgmtOpts := management.Options{
-			Addr:   cfg.Management.Listen,
-			APIKey: os.Getenv(cfg.Management.APIKeyEnv),
-			Logger: logger,
-			Ctx:    ctx,
+			Addr:            cfg.Management.Listen,
+			APIKey:          os.Getenv(cfg.Management.APIKeyEnv),
+			Logger:          logger,
+			Ctx:             ctx,
+			SendBudgets:     func() any { return sendbudget.Receipts() },
+			FenceSendBudget: fenceSendBudget,
 		}
 		if managed {
 			mgmtOpts.Status = func() any { return poller.Status() }
@@ -832,4 +834,9 @@ func splitCommaSeparated(value string) []string {
 		}
 	}
 	return values
+}
+
+// fenceSendBudget adapts sendbudget.Fence to the management API.
+func fenceSendBudget(ctx context.Context, authorization string) (any, bool, error) {
+	return sendbudget.Fence(ctx, authorization)
 }
