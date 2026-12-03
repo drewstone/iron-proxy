@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
@@ -406,6 +407,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		}
 		clientUpgrade = r.Clone(r.Context())
 	}
+	// Observers a request transform attaches learn the end of the exchange on
+	// every path below, refusals and panics included.
+	defer upstreamDone(tctx)
 	// Run request transforms
 	rejectResp, err := pl.ProcessRequest(r.Context(), tctx, r, &result.RequestTransforms)
 	// Copy any captured request body from the body_capture transform's side
@@ -530,7 +534,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	if _, buffered := upstreamBody.(*bytes.Reader); !buffered || resentAfterWrite(r) {
 		upstreamBody = io.NopCloser(upstreamBody)
 	}
-	upstreamReq, err := http.NewRequestWithContext(r.Context(), r.Method, upstreamURL, upstreamBody)
+	upstreamReq, err := http.NewRequestWithContext(observeUpstreamWrite(r.Context(), tctx), r.Method, upstreamURL, upstreamBody)
 	if err != nil {
 		result.Action = transform.ActionContinue
 		result.StatusCode = http.StatusBadGateway
@@ -558,7 +562,9 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 
 	var replayBody []byte
 	replayable := false
-	responseRetryEnabled := p.responseRetryHandler != nil && responseRetryEligible(upstreamReq)
+	// A replay is a second upstream send that an observer admitted once, so a
+	// request with observers is never replayed.
+	responseRetryEnabled := p.responseRetryHandler != nil && responseRetryEligible(upstreamReq) && len(tctx.Upstream) == 0
 	if responseRetryEnabled {
 		upstreamReq.Body, replayBody, replayable, err = prepareReplayBody(
 			upstreamReq.Body,
@@ -579,6 +585,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 
 	resp, err := p.RoundTrip(upstreamReq)
 	if err != nil {
+		upstreamFailed(tctx)
 		if markIfClientCancel(r, err, result) {
 			return
 		}
@@ -655,6 +662,7 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	// Run response transforms
 	finalResp, err := pl.ProcessResponse(r.Context(), tctx, r, resp, &result.ResponseTransforms)
 	if err != nil {
+		upstreamFailed(tctx)
 		if markIfClientCancel(r, err, result) {
 			return
 		}
@@ -667,6 +675,10 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 
 	result.Action = transform.ShortCircuitAction(result.ResponseTransforms)
 	result.StatusCode = finalResp.StatusCode
+	if result.Action != transform.ActionContinue {
+		// A transform replaced the upstream's response; it is not relayed.
+		upstreamFailed(tctx)
+	}
 
 	// MCP response wrapping: filter tools/list payloads and other JSON-RPC
 	// messages on streams from a matched MCP server. WrapResponseBody
@@ -689,6 +701,38 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	}
 
 	p.writeResponse(w, finalResp)
+}
+
+// observeUpstreamWrite reports to each observer once the request's headers
+// are written upstream. Before that the upstream holds no request it could act
+// on; from then on it may, even if the rest of the write fails.
+func observeUpstreamWrite(ctx context.Context, tctx *transform.TransformContext) context.Context {
+	if len(tctx.Upstream) == 0 {
+		return ctx
+	}
+	observers := tctx.Upstream
+	return httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		WroteHeaders: func() {
+			for _, o := range observers {
+				o.RequestStarted()
+			}
+		},
+	})
+}
+
+// upstreamFailed tells each observer that the exchange ended without a relayed
+// response, before the proxy answers the client.
+func upstreamFailed(tctx *transform.TransformContext) {
+	for _, o := range tctx.Upstream {
+		o.Failed()
+	}
+}
+
+// upstreamDone ends each observer's exchange when the handler returns.
+func upstreamDone(tctx *transform.TransformContext) {
+	for _, o := range tctx.Upstream {
+		o.Done()
+	}
 }
 
 type multiReadCloser struct {
