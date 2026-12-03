@@ -118,10 +118,10 @@ func TestSendBudget(t *testing.T) {
 	require.EqualValues(t, 2, got[0].CrossingSend)
 	require.True(t, got[0].Quiescent)
 
-	status, body := management(mgmt, http.MethodPost, "/v1/send-budgets/fence", `{"authorization":"itest-authorization","wait_ms":5000}`)
-	require.Equal(t, http.StatusOK, status, string(body))
+	status, fenced := management(mgmt, http.MethodPost, "/v1/send-budgets/fence", `{"authorization":"itest-authorization","wait_ms":5000}`)
+	require.Equal(t, http.StatusOK, status, string(fenced))
 	var closed receipt
-	require.NoError(t, json.Unmarshal(body, &closed))
+	require.NoError(t, json.Unmarshal(fenced, &closed))
 	require.True(t, closed.Quiescent)
 	require.Equal(t, "limit", closed.FenceReason) // the first fence's reason stands
 	status, _ = management(mgmt, http.MethodPost, "/v1/send-budgets/fence", `{"authorization":"other","wait_ms":0}`)
@@ -145,9 +145,9 @@ func TestSendBudget(t *testing.T) {
 	_ = p.cmd.Wait() // as above
 	require.NoError(t, os.Remove(ledger))
 	p, mgmt = start(true)
-	status, body = post(p)
+	status, refusal := post(p)
 	require.Equal(t, http.StatusForbidden, status)
-	require.Contains(t, string(body), `"fence_reason":"ledger_missing"`)
+	require.Contains(t, refusal, `"fence_reason":"ledger_missing"`)
 	got = receipts(mgmt)
 	require.Equal(t, "ledger_missing", got[0].FenceReason)
 	require.EqualValues(t, 2, received.Load())
