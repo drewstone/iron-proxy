@@ -364,7 +364,6 @@ func TestSendBudget_TheCallersFenceIsPermanent(t *testing.T) {
 // still holds the connection open, is refused.
 func TestSendBudget_TheCrossingSettlesBeforeTheClientReadsDone(t *testing.T) {
 	hold := make(chan struct{})
-	t.Cleanup(func() { close(hold) })
 	var received atomic.Int64
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body) // the request content does not matter here
@@ -376,6 +375,7 @@ func TestSendBudget_TheCrossingSettlesBeforeTheClientReadsDone(t *testing.T) {
 		<-hold
 	}))
 	t.Cleanup(upstream.Close)
+	t.Cleanup(func() { close(hold) }) // runs first: the held handler returns before Close waits on it
 	proxyAddr := budgetProxy(t, "settle-before-done", filepath.Join(t.TempDir(), "a.jsonl"), sendCost, 100_000, 2, "")
 
 	req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("http://%s/api/coding/paas/v4/chat/completions", proxyAddr), strings.NewReader("{}"))
