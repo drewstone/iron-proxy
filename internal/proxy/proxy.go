@@ -64,6 +64,10 @@ type Proxy struct {
 	// allowlisted hostname onto a different port. Overridable in tests.
 	sniUpstreamPort string
 	ready           func() bool
+
+	// connectTarpit delays the answer to a CONNECT refused again and again
+	// for the same target (refusal_tarpit.go); nil when disabled.
+	connectTarpit *refusalTarpit
 }
 
 const notReadyMessage = "proxy is not ready: awaiting control-plane config"
@@ -98,6 +102,12 @@ type Options struct {
 	// requests can never pass through un-transformed (leaking placeholder
 	// credentials upstream) during startup.
 	Ready func() bool
+	// RefusalTarpitDelay is how late a repeated refused CONNECT is answered
+	// (refusal_tarpit.go). Zero means 1 s; negative disables the tarpit.
+	RefusalTarpitDelay time.Duration
+	// RefusalTarpitAfter is how many identical refused CONNECTs inside 10 s
+	// are answered at once before the tarpit holds the next. Zero means 10.
+	RefusalTarpitAfter int
 }
 
 // New creates a new Proxy. In TLSModeMITM, certCache must be non-nil. In
@@ -128,6 +138,7 @@ func New(opts Options) *Proxy {
 		logger:               opts.Logger,
 		shutdownCtx:          shutdownCtx,
 		shutdownCancel:       shutdownCancel,
+		connectTarpit:        newConnectTarpit(opts.RefusalTarpitDelay, opts.RefusalTarpitAfter),
 	}
 
 	p.httpServer = &http.Server{
