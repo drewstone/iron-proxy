@@ -250,7 +250,6 @@ func TestStaticRecord_WrongQtypeReturnsEmpty(t *testing.T) {
 	require.Empty(t, resp.Answer)
 }
 
-
 func TestIntercept_SetProxyIPMovesTheAnswer(t *testing.T) {
 	srv, addr := startTestServer(t, config.DNS{ProxyIP: "127.0.0.1"}, &mockResolver{})
 
