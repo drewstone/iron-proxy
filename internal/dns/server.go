@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"net"
 	"strings"
+	"sync/atomic"
 
 	"github.com/miekg/dns"
 
@@ -24,7 +25,10 @@ type Resolver interface {
 
 // Server is the iron-proxy DNS server.
 type Server struct {
-	proxyIP     net.IP
+	// proxyIP is the answer for intercepted names. A config reload swaps it
+	// (SetProxyIP), so a proxy that boots before its final address is known
+	// answers with that address once it is reloaded in.
+	proxyIP     atomic.Pointer[net.IP]
 	passthrough []string
 	records     map[string]config.DNSRecord // keyed by lowercase FQDN
 	resolver    Resolver
@@ -34,9 +38,9 @@ type Server struct {
 
 // New creates a new DNS server from the given config.
 func New(cfg config.DNS, resolver Resolver, logger *slog.Logger) (*Server, error) {
-	ip := net.ParseIP(cfg.ProxyIP)
-	if ip == nil || ip.To4() == nil {
-		return nil, fmt.Errorf("invalid proxy_ip (must be IPv4): %q", cfg.ProxyIP)
+	ip, err := ParseProxyIP(cfg.ProxyIP)
+	if err != nil {
+		return nil, err
 	}
 
 	records := make(map[string]config.DNSRecord, len(cfg.Records))
@@ -46,12 +50,12 @@ func New(cfg config.DNS, resolver Resolver, logger *slog.Logger) (*Server, error
 	}
 
 	s := &Server{
-		proxyIP:     ip,
 		passthrough: cfg.Passthrough,
 		records:     records,
 		resolver:    resolver,
 		logger:      logger,
 	}
+	s.SetProxyIP(ip)
 
 	s.server = &dns.Server{
 		Addr:    cfg.Listen,
@@ -60,6 +64,26 @@ func New(cfg config.DNS, resolver Resolver, logger *slog.Logger) (*Server, error
 	}
 
 	return s, nil
+}
+
+// ParseProxyIP validates a dns.proxy_ip value: an IPv4 address.
+func ParseProxyIP(raw string) (net.IP, error) {
+	ip := net.ParseIP(raw)
+	if ip == nil || ip.To4() == nil {
+		return nil, fmt.Errorf("invalid proxy_ip (must be IPv4): %q", raw)
+	}
+	return ip.To4(), nil
+}
+
+// ProxyIP is the address intercepted names resolve to now.
+func (s *Server) ProxyIP() net.IP {
+	return *s.proxyIP.Load()
+}
+
+// SetProxyIP changes the address intercepted names resolve to; queries
+// answered after it returns carry the new address.
+func (s *Server) SetProxyIP(ip net.IP) {
+	s.proxyIP.Store(&ip)
 }
 
 // ListenAndServe starts the DNS server. It blocks until the server is shut down.
@@ -197,7 +221,7 @@ func (s *Server) handleIntercept(msg *dns.Msg, q dns.Question) {
 	if q.Qtype == dns.TypeA {
 		msg.Answer = append(msg.Answer, &dns.A{
 			Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET, Ttl: 60},
-			A:   s.proxyIP.To4(),
+			A:   s.ProxyIP().To4(),
 		})
 	}
 }

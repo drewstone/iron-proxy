@@ -291,7 +291,7 @@ func main() {
 			mgmtOpts.Status = func() any { return poller.Status() }
 			mgmtOpts.SyncNow = poller.Poke
 		} else {
-			mgmtOpts.Reload = newReloadFunc(*configPath, holder, mcpHolder, gatewayHolder, pgManager, bodyLimits, logger)
+			mgmtOpts.Reload = newReloadFunc(*configPath, holder, mcpHolder, gatewayHolder, pgManager, dnsServer, bodyLimits, logger)
 		}
 		mgmtServer = management.New(mgmtOpts)
 	}
@@ -717,7 +717,9 @@ func applyPostgresSync(ctx context.Context, mgr *postgres.Manager, local *postgr
 // wrapped in *management.ValidationError so the management server returns
 // 422 and the existing state is left untouched. Validation runs for every
 // component before any state is mutated.
-func newReloadFunc(configPath string, holder *transform.PipelineHolder, mcpHolder *mcp.PolicyHolder, gatewayHolder *mcpgateway.Holder, pgManager *postgres.Manager, bodyLimits transform.BodyLimits, logger *slog.Logger) management.ReloadFunc {
+// newReloadFunc reloads the config file. dnsServer is nil when DNS is off;
+// otherwise the reload also moves its answer to the new dns.proxy_ip.
+func newReloadFunc(configPath string, holder *transform.PipelineHolder, mcpHolder *mcp.PolicyHolder, gatewayHolder *mcpgateway.Holder, pgManager *postgres.Manager, dnsServer *idns.Server, bodyLimits transform.BodyLimits, logger *slog.Logger) management.ReloadFunc {
 	return func(ctx context.Context) error {
 		newCfg, err := config.LoadConfig(configPath)
 		if err != nil {
@@ -742,14 +744,25 @@ func newReloadFunc(configPath string, holder *transform.PipelineHolder, mcpHolde
 		if err != nil {
 			return &management.ValidationError{Err: err}
 		}
+		var newProxyIP net.IP
+		if dnsServer != nil {
+			newProxyIP, err = idns.ParseProxyIP(newCfg.DNS.ProxyIP)
+			if err != nil {
+				return &management.ValidationError{Err: err}
+			}
+		}
 		newPipeline.SetAuditFunc(holder.Load().AuditFunc())
 		holder.Store(newPipeline)
 		mcpHolder.Store(newPolicy)
 		gatewayHolder.Store(newGateway)
 		pgManager.Reload(ctx, newPgListener)
+		if newProxyIP != nil {
+			dnsServer.SetProxyIP(newProxyIP)
+		}
 		logger.Info("pipeline reloaded via management API",
 			slog.String("transforms", newPipeline.Names()),
 			slog.Bool("postgres_listener", newPgListener != nil),
+			slog.String("dns_proxy_ip", newProxyIP.String()),
 		)
 		return nil
 	}
