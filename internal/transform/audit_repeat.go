@@ -19,7 +19,8 @@ const RepeatMsg = "request repeated"
 
 // RefusalAuditLogger writes the audit line NewAuditLogger writes for every
 // request, except that identical refusals collapse. Two refusals are identical
-// when they share method, host, path, refusing transform and status. The first
+// when they share method, host, path, refusing transform, its reject_reason
+// annotation and status. The first
 // refusal of a run is written when it happens; each identical one inside the
 // window after it is counted, and the window's end writes one "request
 // repeated" line whose repeat field is that count. The "request" lines plus
@@ -37,8 +38,8 @@ type RefusalAuditLogger struct {
 }
 
 type refusalKey struct {
-	method, host, path, rejectedBy string
-	status                         int
+	method, host, path, rejectedBy, reason string
+	status                                 int
 }
 
 type refusalRun struct {
@@ -65,11 +66,13 @@ func (l *RefusalAuditLogger) Audit(result *PipelineResult) {
 		l.write(result)
 		return
 	}
+	by, reason := refusingTransform(result)
 	key := refusalKey{
 		method:     result.Method,
 		host:       result.Host,
 		path:       result.Path,
-		rejectedBy: rejectedBy(result),
+		rejectedBy: by,
+		reason:     reason,
 		status:     result.StatusCode,
 	}
 	l.mu.Lock()
@@ -132,6 +135,9 @@ func (l *RefusalAuditLogger) writeRepeat(key refusalKey, sni string, mode Mode, 
 	if key.rejectedBy != "" {
 		attrs = append(attrs, slog.String("rejected_by", key.rejectedBy))
 	}
+	if key.reason != "" {
+		attrs = append(attrs, slog.String("reject_reason", key.reason))
+	}
 	attrs = append(attrs,
 		slog.Int("repeat", count),
 		slog.Int64("window_ms", l.window.Milliseconds()),
@@ -139,11 +145,14 @@ func (l *RefusalAuditLogger) writeRepeat(key refusalKey, sni string, mode Mode, 
 	l.logger.Warn(RepeatMsg, attrs...)
 }
 
-func rejectedBy(result *PipelineResult) string {
+// refusingTransform names the first transform that refused the request and
+// the reject_reason it annotated, if any.
+func refusingTransform(result *PipelineResult) (name, reason string) {
 	for _, tr := range result.RequestTransforms {
 		if tr.Action == ActionReject {
-			return tr.Name
+			annotated, _ := tr.Annotations["reject_reason"].(string)
+			return tr.Name, annotated
 		}
 	}
-	return ""
+	return "", ""
 }
