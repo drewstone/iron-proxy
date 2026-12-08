@@ -250,3 +250,21 @@ func TestStaticRecord_WrongQtypeReturnsEmpty(t *testing.T) {
 	require.Empty(t, resp.Answer)
 }
 
+func TestIntercept_SetProxyIPMovesTheAnswer(t *testing.T) {
+	srv, addr := startTestServer(t, config.DNS{ProxyIP: "127.0.0.1"}, &mockResolver{})
+
+	ip, err := ParseProxyIP("10.158.181.62")
+	require.NoError(t, err)
+	srv.SetProxyIP(ip)
+
+	resp := query(t, addr, "example.com", dns.TypeA)
+	require.Len(t, resp.Answer, 1)
+	require.Equal(t, net.ParseIP("10.158.181.62").To4(), resp.Answer[0].(*dns.A).A)
+}
+
+func TestParseProxyIP_RejectsNonIPv4(t *testing.T) {
+	for _, raw := range []string{"", "not-an-ip", "::1"} {
+		_, err := ParseProxyIP(raw)
+		require.Error(t, err, raw)
+	}
+}

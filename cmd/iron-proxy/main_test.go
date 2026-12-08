@@ -6,11 +6,18 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/ironsh/iron-proxy/internal/config"
+	idns "github.com/ironsh/iron-proxy/internal/dns"
+	"github.com/ironsh/iron-proxy/internal/management"
+	"github.com/ironsh/iron-proxy/internal/mcp"
+	"github.com/ironsh/iron-proxy/internal/mcpgateway"
 	"github.com/ironsh/iron-proxy/internal/postgres"
 	"github.com/ironsh/iron-proxy/internal/transform"
 	"github.com/ironsh/iron-proxy/internal/transform/secrets"
@@ -362,4 +369,36 @@ func TestApplyPipelineSync_PreservesAuditFunc(t *testing.T) {
 
 	holder.Load().EmitAudit(nil)
 	require.True(t, called, "audit func should be carried over to the new pipeline")
+}
+
+// A proxy can boot before its final address is known; reloading the config
+// with the new dns.proxy_ip moves the DNS answer, and a bad one changes nothing.
+func TestReload_MovesTheDNSAnswerToTheNewProxyIP(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "proxy.yaml")
+	write := func(ip string) {
+		yaml := "dns:\n  proxy_ip: \"" + ip + "\"\ntls:\n  ca_cert: \"/tmp/ca.crt\"\n  ca_key: \"/tmp/ca.key\"\n"
+		require.NoError(t, os.WriteFile(path, []byte(yaml), 0o600))
+	}
+	logger := discardLogger()
+	dnsServer, err := idns.New(config.DNS{ProxyIP: "127.0.0.1", Listen: "127.0.0.1:0"}, nil, logger)
+	require.NoError(t, err)
+	reload := newReloadFunc(
+		path,
+		transform.NewPipelineHolder(transform.NewPipeline(nil, transform.BodyLimits{}, logger)),
+		mcp.NewPolicyHolder(nil),
+		mcpgateway.NewHolder(nil),
+		postgres.NewManager(logger),
+		dnsServer,
+		transform.BodyLimits{},
+		logger,
+	)
+
+	write("10.158.181.62")
+	require.NoError(t, reload(context.Background()))
+	require.Equal(t, "10.158.181.62", dnsServer.ProxyIP().String())
+
+	write("not-an-ip")
+	var invalid *management.ValidationError
+	require.ErrorAs(t, reload(context.Background()), &invalid)
+	require.Equal(t, "10.158.181.62", dnsServer.ProxyIP().String())
 }
