@@ -151,7 +151,10 @@ func main() {
 	}
 
 	// Set up audit function.
-	auditFunc := transform.AuditFunc(transform.NewAuditLogger(logger))
+	// Identical refusals collapse into one counted line per window, so a
+	// client retrying a refused host cannot flood the audit log.
+	auditLogger := transform.NewRefusalAuditLogger(logger, transform.DefaultRefusalRepeatWindow)
+	auditFunc := transform.AuditFunc(auditLogger.Audit)
 	var otelShutdown func(context.Context) error
 	if otelCfg.Enabled() {
 		otelProvider, otelErr := iotel.NewLoggerProvider(ctx, otelCfg)
@@ -363,6 +366,8 @@ func main() {
 	if err := p.Shutdown(shutdownCtx); err != nil {
 		logger.Error("proxy shutdown error", slog.String("error", err.Error()))
 	}
+	// After the proxy stops serving, so every refusal it answered is counted.
+	auditLogger.Flush()
 	if err := metricsServer.Shutdown(shutdownCtx); err != nil {
 		logger.Error("metrics server shutdown error", slog.String("error", err.Error()))
 	}

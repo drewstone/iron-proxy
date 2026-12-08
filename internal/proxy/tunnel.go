@@ -106,6 +106,12 @@ func (p *Proxy) handleTunnelCONNECT(w http.ResponseWriter, req *http.Request) {
 			http.Error(w, http.StatusText(http.StatusForbidden), http.StatusForbidden)
 			return
 		}
+		// A policy refusal repeated in a tight loop is answered late, so the
+		// loop costs this proxy (and the host's log path) a line a second,
+		// not a thousand. The decision above stands either way.
+		if rejectResp.StatusCode == http.StatusForbidden {
+			p.connectTarpit.hold(req.Context(), p.shutdownCtx.Done(), host, rejectResp.StatusCode)
+		}
 		p.writeResponse(w, rejectResp)
 		return
 	}
@@ -325,7 +331,9 @@ func (p *Proxy) tunnelTransformCheck(remoteAddr, target string, connectHeaders h
 	if rejectResp != nil {
 		result.Action = transform.ShortCircuitAction(result.RequestTransforms)
 		result.StatusCode = rejectResp.StatusCode
-		p.logger.Info("tunnel short-circuited by transform",
+		// The audit line records the same target, status and refusing
+		// transform; at Info this doubled every refused CONNECT's lines.
+		p.logger.Debug("tunnel short-circuited by transform",
 			slog.String("target", target),
 			slog.Int("status", rejectResp.StatusCode),
 		)
