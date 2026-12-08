@@ -81,7 +81,12 @@ func (s *Server) handleQuery(w dns.ResponseWriter, r *dns.Msg) {
 	for _, q := range r.Question {
 		name := strings.ToLower(q.Name)
 
-		if rr, ok := s.staticRecord(q, name); ok {
+		if isLocalhost(name) {
+			if rr := loopback(q); rr != nil {
+				msg.Answer = append(msg.Answer, rr)
+			}
+			s.logger.Debug("dns loopback", slog.String("name", name))
+		} else if rr, ok := s.staticRecord(q, name); ok {
 			msg.Answer = append(msg.Answer, rr)
 			s.logger.Debug("dns static", slog.String("name", name))
 		} else if s.isPassthrough(name) {
@@ -95,6 +100,28 @@ func (s *Server) handleQuery(w dns.ResponseWriter, r *dns.Msg) {
 
 	if err := w.WriteMsg(msg); err != nil {
 		s.logger.Error("dns write failed", slog.String("error", err.Error()))
+	}
+}
+
+// isLocalhost reports whether a lowercase FQDN is localhost or a name under
+// it. RFC 6761 §6.3 reserves them for loopback: a client inside the sandbox
+// that names app.localhost means itself, so no static record, passthrough or
+// interception may send it anywhere else.
+func isLocalhost(name string) bool {
+	return name == "localhost." || strings.HasSuffix(name, ".localhost.")
+}
+
+// loopback answers a localhost query with 127.0.0.1 or ::1; any other type
+// has no answer.
+func loopback(q dns.Question) dns.RR {
+	hdr := dns.RR_Header{Name: q.Name, Rrtype: q.Qtype, Class: dns.ClassINET, Ttl: 60}
+	switch q.Qtype {
+	case dns.TypeA:
+		return &dns.A{Hdr: hdr, A: net.IPv4(127, 0, 0, 1).To4()}
+	case dns.TypeAAAA:
+		return &dns.AAAA{Hdr: hdr, AAAA: net.IPv6loopback}
+	default:
+		return nil
 	}
 }
 
