@@ -26,6 +26,12 @@ func (c *countingResolver) LookupHost(_ context.Context, host string) ([]string,
 	return []string{"203.0.113.7"}, nil
 }
 
+func (c *countingResolver) names() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]string(nil), c.asked...)
+}
+
 // TestLocalhost_NamesAnswerLoopbackAndNeverLeaveTheBox queries the server over
 // UDP as a sandbox does. RFC 6761 §6.3: localhost and every name under it are
 // loopback. Before this, every *.localhost name answered the proxy's own
@@ -55,7 +61,7 @@ func TestLocalhost_NamesAnswerLoopbackAndNeverLeaveTheBox(t *testing.T) {
 		require.Equal(t, dns.RcodeSuccess, mx.Rcode, name)
 		require.Empty(t, mx.Answer, name)
 	}
-	require.Empty(t, resolver.asked, "a localhost name is never sent upstream")
+	require.Empty(t, resolver.names(), "a localhost name is never sent upstream")
 
 	// Names that only contain "localhost" are not under it.
 	for _, name := range []string{"localhost.example.com", "notlocalhost", "mylocalhost"} {
