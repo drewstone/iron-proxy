@@ -26,6 +26,7 @@ import (
 	"github.com/ironsh/iron-proxy/internal/hostmatch"
 	"github.com/ironsh/iron-proxy/internal/mcp"
 	"github.com/ironsh/iron-proxy/internal/mcpgateway"
+	"github.com/ironsh/iron-proxy/internal/npmcache"
 	"github.com/ironsh/iron-proxy/internal/responseretry"
 	"github.com/ironsh/iron-proxy/internal/transform"
 	"github.com/ironsh/iron-proxy/internal/transform/secrets"
@@ -36,6 +37,7 @@ import (
 // listener peeks the SNI from the ClientHello and TCP-passthroughs to the
 // upstream without terminating TLS.
 type Proxy struct {
+	npmCache             *npmcache.Client
 	httpServer           *http.Server
 	httpsServer          *http.Server
 	httpsAddr            string
@@ -74,16 +76,17 @@ const notReadyMessage = "proxy is not ready: awaiting control-plane config"
 
 // Options configures Proxy construction.
 type Options struct {
-	HTTPAddr   string
-	HTTPSAddr  string
-	TunnelAddr string
-	TLSMode    string
-	CertCache  *certcache.Cache // required when TLSMode == config.TLSModeMITM
-	Pipeline   *transform.PipelineHolder
-	Resolver   *net.Resolver
-	Guard      *dnsguard.Guard   // nil is treated as an empty (no-op) guard
-	MCPPolicy  *mcp.PolicyHolder // optional MCP-aware policy interceptor; nil disables MCP handling
-	MCPGateway *mcpgateway.Holder
+	NPMCacheSocket string
+	HTTPAddr       string
+	HTTPSAddr      string
+	TunnelAddr     string
+	TLSMode        string
+	CertCache      *certcache.Cache // required when TLSMode == config.TLSModeMITM
+	Pipeline       *transform.PipelineHolder
+	Resolver       *net.Resolver
+	Guard          *dnsguard.Guard   // nil is treated as an empty (no-op) guard
+	MCPPolicy      *mcp.PolicyHolder // optional MCP-aware policy interceptor; nil disables MCP handling
+	MCPGateway     *mcpgateway.Holder
 	// ResponseRetryHandler may add headers and replay the exact transformed
 	// request once after selected upstream response statuses.
 	ResponseRetryHandler *responseretry.Handler
@@ -122,6 +125,7 @@ func New(opts Options) *Proxy {
 		guard, _ = dnsguard.New(nil)
 	}
 	p := &Proxy{
+		npmCache:             npmcache.NewClient(opts.NPMCacheSocket, guard),
 		ready:                opts.Ready,
 		httpsAddr:            opts.HTTPSAddr,
 		tlsMode:              opts.TLSMode,
