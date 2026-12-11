@@ -25,6 +25,7 @@ import (
 	"github.com/ironsh/iron-proxy/internal/mcp"
 	"github.com/ironsh/iron-proxy/internal/mcpgateway"
 	"github.com/ironsh/iron-proxy/internal/metrics"
+	"github.com/ironsh/iron-proxy/internal/npmcache"
 	iotel "github.com/ironsh/iron-proxy/internal/otel"
 	"github.com/ironsh/iron-proxy/internal/postgres"
 	"github.com/ironsh/iron-proxy/internal/proxy"
@@ -64,7 +65,22 @@ func main() {
 	configPath := flag.String("config", "", "path to iron-proxy YAML config file")
 	requireSSH := flag.Bool("ssh", false, "require SSH configuration at startup")
 	tokenFlag := flag.String("token", "", "control plane bearer token (managed mode)")
+	cacheListen := flag.String("npm-cache-listen", "", "serve only the public npm archive cache on this Unix socket")
+	cacheDir := flag.String("npm-cache-dir", "", "private cache directory for the npm socket service")
 	flag.Parse()
+	if *cacheListen != "" || *cacheDir != "" {
+		if *configPath != "" || *tokenFlag != "" || *requireSSH || flag.NArg() != 0 {
+			fmt.Fprintln(os.Stderr, "npm cache listener does not accept proxy options")
+			os.Exit(2)
+		}
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		if err := npmcache.Serve(ctx, *cacheListen, *cacheDir); err != nil {
+			fmt.Fprintln(os.Stderr, "npm cache:", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -252,6 +268,7 @@ func main() {
 
 	// Initialize proxy.
 	p := proxy.New(proxy.Options{
+		NPMCacheSocket:                os.Getenv("IRON_PROXY_NPM_CACHE_SOCKET"),
 		HTTPAddr:                      cfg.Proxy.HTTPListen,
 		HTTPSAddr:                     cfg.Proxy.HTTPSListen,
 		TunnelAddr:                    cfg.Proxy.TunnelListen,

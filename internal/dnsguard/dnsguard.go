@@ -67,6 +67,27 @@ type Guard struct {
 	prefixes []netip.Prefix
 }
 
+// Covers reports whether this guard rejects every prefix denied by other.
+// An optional shared upstream must never weaken the client's address policy.
+func (g *Guard) Covers(other *Guard) bool {
+	if other == nil {
+		return true
+	}
+	for _, denied := range other.prefixes {
+		covered := false
+		for _, own := range g.prefixes {
+			if own.Bits() <= denied.Bits() && own.Contains(denied.Addr()) {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			return false
+		}
+	}
+	return true
+}
+
 // New compiles a Guard from CIDR strings. CIDR notation is required: bare IPs
 // like "1.2.3.4" are rejected, forcing operators to be explicit about scope.
 // A nil or empty list yields an empty guard whose checks always pass.

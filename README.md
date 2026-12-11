@@ -872,6 +872,35 @@ iron-proxy generates leaf certificates on the fly, signed by the CA you provide.
 The client container must trust this CA (add it to the system trust store or pass
 it via `--cacert`). Certs are cached in an LRU cache keyed by SNI hostname.
 
+## Optional public npm archive cache
+
+On a build host, one operator-owned process can serve public npm release
+archives to multiple proxies. Give the process two dedicated private directories.
+Run it under the same unprivileged UID as the proxies.
+
+```sh
+iron-proxy -npm-cache-listen /run/tangle-npm/cache.sock -npm-cache-dir /var/cache/npm
+```
+
+Mount only the socket directory read-only in each trusted proxy and set
+`IRON_PROXY_NPM_CACHE_SOCKET=/run/tangle-npm/cache.sock`. Keep both directories
+outside the workload. Unset the variable to disable the client. The Unix
+socket accepts GET requests and returns 204 for `/healthz`. It has mode 0600.
+
+The proxy applies the normal policy and audit pipeline. Only anonymous HTTPS
+GETs for canonical registry.npmjs.org tarballs are eligible. Requests with
+credentials, query strings, range headers, custom routing or a stricter IP
+policy take the ordinary path. The cache fetches the archive itself over
+verified TLS, without forwarding caller headers or following redirects.
+Metadata and private registries stay on the ordinary path. The logical
+registry URL in lockfiles stays the same.
+
+Records have a one-hour lifetime and a 192 MiB archive limit. The set of
+files, including incomplete writes, fits within 4 GiB on a 4 KiB filesystem.
+The service verifies each record before sending it. A missing socket or
+ineligible response falls back to the normal transport. A failed transfer
+after the response starts is surfaced to the package manager.
+
 ## Routing traffic to the proxy
 
 There are three approaches, with increasing enforcement.
