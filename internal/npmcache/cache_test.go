@@ -22,6 +22,20 @@ import (
 )
 
 const archive = "/@types/node/-/node-24.2.1.tgz"
+
+func TestHostClientsRequireDedicatedMount(t *testing.T) {
+	parent := t.TempDir()
+	path := filepath.Join(parent, "cache.sock")
+	mode, err := socketMode(path, false)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0600), mode)
+	for _, perm := range []os.FileMode{0700, 0710, 0770, 0777} {
+		require.NoError(t, os.Chmod(parent, perm))
+		_, err := socketMode(path, true)
+		require.Error(t, err)
+	}
+}
+
 const registry = "https://registry.npmjs.org"
 
 func get(t *testing.T, url string) *http.Request {
@@ -183,6 +197,14 @@ func TestSocketEndToEnd(t *testing.T) {
 	require.NoError(t, os.WriteFile(filename, full, 0600))
 	require.Equal(t, payload, download())
 	require.Equal(t, int64(3), calls.Load())
+	// Only the 32 warm transfers came from complete, verified records.
+	// The interrupted read, two repairs and credentialed path are not hits.
+	status, err := client.transport.RoundTrip(get(t, "http://cache/healthz"))
+	require.NoError(t, err)
+	require.NoError(t, status.Body.Close())
+	require.Equal(t, http.StatusNoContent, status.StatusCode)
+	require.Equal(t, "32", status.Header.Get("X-Npm-Cache-Hits"))
+	require.Equal(t, strconv.Itoa(32*len(payload)), status.Header.Get("X-Npm-Cache-Hit-Bytes"))
 	require.NoError(t, server.Close())
 	require.Nil(t, client.Lookup(req))
 }

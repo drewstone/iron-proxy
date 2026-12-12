@@ -885,7 +885,16 @@ iron-proxy -npm-cache-listen /run/tangle-npm/cache.sock -npm-cache-dir /var/cach
 Mount only the socket directory read-only in each trusted proxy and set
 `IRON_PROXY_NPM_CACHE_SOCKET=/run/tangle-npm/cache.sock`. Keep both directories
 outside the workload. Unset the variable to disable the client. The Unix
-socket accepts GET requests and returns 204 for `/healthz`. It has mode 0600.
+socket has mode 0600 by default. A GET to `/healthz` returns 204 and reports
+process totals in `X-Npm-Cache-Requests`, `X-Npm-Cache-Hits` and
+`X-Npm-Cache-Hit-Bytes`. Hits count only completed writes from verified records.
+
+For a Linux proxy running as 0:0 without DAC override, the operator can
+start the writer with `-npm-cache-host-clients`. Keep the enclosing directory
+private to the operator and the data directory 0700. Set only the socket
+directory to mode 02710, owned by the writer UID and group 0. The socket
+inherits group 0 and uses mode 0620. Bind only that directory read-only
+in trusted proxies. Keep the writer under its unprivileged UID and GID.
 
 The proxy applies the normal policy and audit pipeline. Only anonymous HTTPS
 GETs for canonical registry.npmjs.org tarballs are eligible. Requests with
