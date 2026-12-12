@@ -50,6 +50,7 @@ type store struct {
 	next     []int
 	upstream http.RoundTripper
 	active   chan struct{}
+	disk     chan struct{}
 }
 
 func openStore(dir string, upstream http.RoundTripper) (*store, error) {
@@ -66,7 +67,14 @@ func openStore(dir string, upstream http.RoundTripper) (*store, error) {
 		lock.Close()
 		return nil, err
 	}
-	s := &store{root: root, lock: lock, upstream: upstream, active: make(chan struct{}, 64), byKey: make(map[[32]byte]*slot), next: make([]int, len(tiers))}
+	// File operations can pin OS threads even with a fractional CPU quota.
+	// Leave headroom under the writer's 64-task limit for the Go runtime
+	// and network stack, without serializing TLS and origin response headers.
+	s := &store{
+		root: root, lock: lock, upstream: upstream,
+		active: make(chan struct{}, 64), disk: make(chan struct{}, 20),
+		byKey: make(map[[32]byte]*slot), next: make([]int, len(tiers)),
+	}
 	valid := make(map[string]*slot)
 	for i, tier := range tiers {
 		slots := make([]*slot, tier.count)
@@ -155,7 +163,21 @@ func headers(w http.ResponseWriter, n int64, remaining int64) {
 	w.Header().Set("Date", time.Now().UTC().Add(-time.Duration(age)*time.Second).Format(http.TimeFormat))
 }
 
-func (s *store) hit(w http.ResponseWriter, sl *slot, key [32]byte, now time.Time) bool {
+func (s *store) acquireDisk(ctx context.Context) bool {
+	select {
+	case s.disk <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *store) serveStored(ctx context.Context, w http.ResponseWriter, sl *slot, key [32]byte) bool {
+	if !s.acquireDisk(ctx) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return true
+	}
+	defer func() { <-s.disk }()
 	if !sl.mu.TryRLock() {
 		return false
 	}
@@ -169,7 +191,7 @@ func (s *store) hit(w http.ResponseWriter, sl *slot, key [32]byte, now time.Time
 	if _, err = io.ReadFull(f, hdr[:]); err != nil || !bytes.Equal(hdr[:32], key[:]) {
 		return false
 	}
-	left := int64(binary.BigEndian.Uint64(hdr[32:40])) - now.Unix()
+	left := int64(binary.BigEndian.Uint64(hdr[32:40])) - time.Now().Unix()
 	if left <= 0 || left > int64(ttl/time.Second) {
 		return false
 	}
@@ -256,11 +278,10 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	key := sha256.Sum256([]byte(r.URL.Path))
-	now := time.Now()
 	s.mu.Lock()
 	sl := s.byKey[key]
 	s.mu.Unlock()
-	if sl != nil && s.hit(w, sl, key, now) {
+	if sl != nil && s.serveStored(r.Context(), w, sl, key) {
 		return
 	}
 	// Fixed scheme and authority, no request credentials or arbitrary headers,
@@ -273,6 +294,7 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	up.Header.Set("Accept-Encoding", "identity")
+	now := time.Now()
 	resp, err := s.upstream.RoundTrip(up)
 	if err != nil {
 		w.WriteHeader(http.StatusBadGateway)
@@ -283,6 +305,11 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
+	if !s.acquireDisk(ctx) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+		return
+	}
+	defer func() { <-s.disk }()
 	headers(w, resp.ContentLength, int64(ttl/time.Second))
 	for i, tier := range tiers {
 		if resp.ContentLength <= tier.limit {

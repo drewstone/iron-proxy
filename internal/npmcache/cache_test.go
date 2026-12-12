@@ -142,8 +142,21 @@ func TestSocketEndToEnd(t *testing.T) {
 		return string(b)
 	}
 	require.Equal(t, payload, download())
+	// A disconnected client must release its request slot even if every
+	// file operation is blocked. Exercise the real Unix socket timeout.
+	for range cap(h.disk) {
+		h.disk <- struct{}{}
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+	require.Nil(t, client.Lookup(req.Clone(ctx)))
+	require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+	require.Eventually(t, func() bool { return len(h.active) == 0 }, time.Second, time.Millisecond)
+	for range cap(h.disk) {
+		<-h.disk
+	}
 	var wg sync.WaitGroup
-	for range 16 {
+	for range 32 {
 		wg.Go(func() {
 			if download() != payload {
 				leaked.Store(true)
