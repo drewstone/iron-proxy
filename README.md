@@ -901,6 +901,10 @@ The service verifies each record before sending it. A missing socket or
 ineligible response falls back to the normal transport. A failed transfer
 after the response starts is surfaced to the package manager.
 
+Each writer admits up to 64 requests and runs up to 20 file transfers at
+once. This leaves room for Go runtime threads under a 64-task process
+limit. Requests above the admission limit use the ordinary proxy path.
+
 ## Routing traffic to the proxy
 
 There are three approaches, with increasing enforcement.
