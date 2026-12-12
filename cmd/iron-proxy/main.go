@@ -67,15 +67,16 @@ func main() {
 	tokenFlag := flag.String("token", "", "control plane bearer token (managed mode)")
 	cacheListen := flag.String("npm-cache-listen", "", "serve only the public npm archive cache on this Unix socket")
 	cacheDir := flag.String("npm-cache-dir", "", "private cache directory for the npm socket service")
+	hostClients := flag.Bool("npm-cache-host-clients", false, "allow isolated GID 0 proxies on a dedicated setgid socket directory")
 	flag.Parse()
-	if *cacheListen != "" || *cacheDir != "" {
+	if *cacheListen != "" || *cacheDir != "" || *hostClients {
 		if *configPath != "" || *tokenFlag != "" || *requireSSH || flag.NArg() != 0 {
 			fmt.Fprintln(os.Stderr, "npm cache listener does not accept proxy options")
 			os.Exit(2)
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
-		if err := npmcache.Serve(ctx, *cacheListen, *cacheDir); err != nil {
+		if err := npmcache.Serve(ctx, *cacheListen, *cacheDir, *hostClients); err != nil {
 			fmt.Fprintln(os.Stderr, "npm cache:", err)
 			os.Exit(1)
 		}

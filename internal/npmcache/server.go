@@ -63,11 +63,34 @@ func cacheable(resp *http.Response, now time.Time) bool {
 	return true
 }
 
+// Linux requires search on the directory and write on the socket to connect.
+// The operator owns the enclosing tree. In host mode its setgid mount gives
+// the socket group 0 without adding the unprivileged writer to that group.
+func socketMode(path string, hostClients bool) (os.FileMode, error) {
+	if !hostClients {
+		return 0600, nil
+	}
+	info, err := os.Lstat(filepath.Dir(path))
+	if err != nil {
+		return 0, err
+	}
+	st := info.Sys().(*syscall.Stat_t)
+	if os.Geteuid() == 0 || int(st.Uid) != os.Geteuid() || st.Gid != 0 ||
+		info.Mode() != os.ModeDir|os.ModeSetgid|0710 {
+		return 0, errors.New("host clients require a writer-owned 02710 socket directory with group 0")
+	}
+	return 0620, nil
+}
+
 // Serve is a separate, unprivileged single writer. No Internet listener,
 // environment proxy, TLS exception, redirect follower or token resolver.
-func Serve(ctx context.Context, path, dir string) error {
+func Serve(ctx context.Context, path, dir string, hostClients bool) error {
 	if !filepath.IsAbs(path) || !filepath.IsAbs(dir) || filepath.Dir(path) == filepath.Clean(dir) {
 		return errors.New("separate absolute socket and data paths required")
+	}
+	mode, err := socketMode(path, hostClients)
+	if err != nil {
+		return err
 	}
 	guard, err := publicGuard()
 	if err != nil {
@@ -115,7 +138,16 @@ func Serve(ctx context.Context, path, dir string) error {
 		return err
 	}
 	defer listener.Close()
-	if err = os.Chmod(path, 0600); err != nil {
+	if hostClients {
+		info, err := os.Lstat(path)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSocket == 0 || info.Sys().(*syscall.Stat_t).Gid != 0 {
+			return errors.New("host socket did not inherit group 0")
+		}
+	}
+	if err = os.Chmod(path, mode); err != nil {
 		return err
 	}
 	server := &http.Server{

@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -51,6 +52,9 @@ type store struct {
 	upstream http.RoundTripper
 	active   chan struct{}
 	disk     chan struct{}
+	requests atomic.Uint64
+	hits     atomic.Uint64
+	hitBytes atomic.Uint64
 }
 
 func openStore(dir string, upstream http.RoundTripper) (*store, error) {
@@ -205,7 +209,11 @@ func (s *store) serveStored(ctx context.Context, w http.ResponseWriter, sl *slot
 		return false
 	}
 	headers(w, n, left)
-	_, _ = io.CopyN(w, f, n)
+	if _, err := io.CopyN(w, f, n); err == nil {
+		s.hitBytes.Add(uint64(n))
+		s.hits.Add(1)
+	}
+	// Headers have already gone out. Never append a second response on error.
 	return true
 }
 
@@ -263,6 +271,11 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/healthz" {
+		// Only the private socket exposes counters. Never return package
+		// names, paths, client identifiers or per-request hit information.
+		w.Header().Set("X-Npm-Cache-Requests", strconv.FormatUint(s.requests.Load(), 10))
+		w.Header().Set("X-Npm-Cache-Hits", strconv.FormatUint(s.hits.Load(), 10))
+		w.Header().Set("X-Npm-Cache-Hit-Bytes", strconv.FormatUint(s.hitBytes.Load(), 10))
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -270,6 +283,7 @@ func (s *store) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 		return
 	}
+	s.requests.Add(1)
 	select {
 	case s.active <- struct{}{}:
 		defer func() { <-s.active }()
