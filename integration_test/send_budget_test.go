@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 )
@@ -34,7 +35,7 @@ func TestSendBudget(t *testing.T) {
 		received.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = fmt.Fprint(w, "data: {\"model\":\"glm-5.3-flash\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"+
-			"data: {\"model\":\"glm-5.3-flash\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500,"+
+			"data: {\"model\":\"glm-5.3-flash\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500,\"total_tokens\":1500,"+
 			"\"prompt_tokens_details\":{\"cached_tokens\":200}}}\n\ndata: [DONE]\n\n")
 	}))
 	t.Cleanup(upstream.Close)
@@ -44,9 +45,10 @@ func TestSendBudget(t *testing.T) {
 	dnsAddr := startTestDNSResolver(t)
 	ledger := filepath.Join(tmpDir, "send-budget", "itest-authorization.jsonl")
 
+	var tokens map[string]int64
 	start := func(mustExist bool) (*proxyInstance, string) {
 		cfg := renderConfig(t, tmpDir, "send_budget.yaml", map[string]any{
-			"TestDNSAddr": dnsAddr, "Ledger": ledger, "MustExist": mustExist,
+			"TestDNSAddr": dnsAddr, "Ledger": ledger, "MustExist": mustExist, "Tokens": tokens,
 		})
 		p := startProxy(t, binary, cfg, nil)
 		return p, p.AddrFor(t, "management server starting")
@@ -64,15 +66,18 @@ func TestSendBudget(t *testing.T) {
 		return resp.StatusCode, string(body)
 	}
 	type receipt struct {
-		Authorization string `json:"authorization"`
-		ProvenMicros  int64  `json:"proven_micros"`
-		UnknownMicros int64  `json:"unknown_micros"`
-		Fenced        bool   `json:"fenced"`
-		FenceReason   string `json:"fence_reason"`
-		CrossingSend  int64  `json:"crossing_send"`
-		InFlight      int    `json:"in_flight"`
-		Quiescent     bool   `json:"quiescent"`
-		Sends         []struct {
+		Authorization  string `json:"authorization"`
+		ProvenMicros   int64  `json:"proven_micros"`
+		UnknownMicros  int64  `json:"unknown_micros"`
+		ProvenTokens   int64  `json:"proven_tokens"`
+		UnknownTokens  int64  `json:"unknown_tokens"`
+		ReservedTokens int64  `json:"reserved_tokens"`
+		Fenced         bool   `json:"fenced"`
+		FenceReason    string `json:"fence_reason"`
+		CrossingSend   int64  `json:"crossing_send"`
+		InFlight       int    `json:"in_flight"`
+		Quiescent      bool   `json:"quiescent"`
+		Sends          []struct {
 			Send  int64  `json:"send"`
 			State string `json:"state"`
 		} `json:"sends"`
@@ -151,4 +156,65 @@ func TestSendBudget(t *testing.T) {
 	got = receipts(mgmt)
 	require.Equal(t, "ledger_missing", got[0].FenceReason)
 	require.EqualValues(t, 2, received.Load())
+
+	// The same binary and wire response under a token authorization.
+	// 1,000 input - 200 cache hits + 500 output leaves 1,499, one
+	// token short of the next request's maximum liability.
+	stop := func() {
+		require.NoError(t, p.cmd.Process.Kill())
+		_ = p.cmd.Wait() // the kill is the exit being waited for
+	}
+	stop()
+	ledger = filepath.Join(tmpDir, "tokens.jsonl")
+	tokens = map[string]int64{"limit": 2799, "bound": 1500}
+	p, mgmt = start(false)
+	status, body := post(p)
+	require.Equal(t, http.StatusOK, status, body)
+	status, body = post(p)
+	require.Equal(t, http.StatusForbidden, status, body)
+	require.Contains(t, body, `"fence_reason":"token_limit"`)
+	require.EqualValues(t, 3, received.Load())
+	got = receipts(mgmt)
+	require.Len(t, got, 1)
+	require.EqualValues(t, 1300, got[0].ProvenTokens)
+	require.Zero(t, got[0].ReservedTokens)
+	require.True(t, got[0].Quiescent)
+	stop()
+	p, mgmt = start(true)
+	status, _ = post(p)
+	require.Equal(t, http.StatusForbidden, status)
+	require.EqualValues(t, 1300, receipts(mgmt)[0].ProvenTokens)
+
+	// Two incomplete HTTP bodies keep both admissions alive. Kill the
+	// actual process and verify both liabilities survive in full.
+	stop()
+	ledger = filepath.Join(tmpDir, "interrupted.jsonl")
+	tokens["limit"] = 3000
+	p, mgmt = start(false)
+	for range 2 {
+		conn, err := net.DialTimeout("tcp", p.HTTPAddr, 5*time.Second)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, conn.Close()) })
+		_, err = fmt.Fprintf(conn, "POST /api/coding/paas/v4/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Length: 2\r\n\r\n{", modelHost)
+		require.NoError(t, err)
+	}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		got = receipts(mgmt)
+		require.Len(t, got, 1)
+		if got[0].InFlight == 2 {
+			break
+		}
+		require.True(t, time.Now().Before(deadline), "waiting for two admissions")
+	}
+	require.EqualValues(t, 3000, got[0].ReservedTokens)
+	stop()
+	p, mgmt = start(true)
+	status, _ = post(p)
+	require.Equal(t, http.StatusForbidden, status)
+	got = receipts(mgmt)
+	require.Len(t, got, 1)
+	require.Len(t, got[0].Sends, 2)
+	require.EqualValues(t, 3000, got[0].UnknownTokens)
+	require.Zero(t, got[0].ReservedTokens)
+	require.True(t, got[0].Quiescent)
 }
