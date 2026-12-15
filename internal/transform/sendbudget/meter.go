@@ -13,6 +13,44 @@ import (
 // Larger input passes through unparsed and its send settles as unknown.
 const maxLine = 4 << 20
 
+func (u *Usage) valid() bool {
+	return u != nil && u.Input >= 0 && u.Output >= 0 && u.Input <= maxTokens && u.Output <= maxTokens && u.CachedInput >= 0 && u.CachedInput <= u.Input
+}
+
+// Only the upstream's reported cache hits get credit. A missing split
+// charges the whole prompt. An incomplete exchange retains at least its
+// full reservation, including on replay.
+func (t TokenTerms) charge(state string, u *Usage) int64 {
+	if state == StateNotSent {
+		return 0
+	}
+	var n int64
+	if u.valid() {
+		n = u.Input - u.CachedInput + u.Output
+	}
+	if state == StateUnknown {
+		return max(n, t.MaxPerSend)
+	}
+	return n
+}
+
+func (t TokenTerms) validRecord(r *record) bool {
+	switch r.State {
+	case StateSettled:
+		if !r.Usage.valid() || r.Status < 200 || r.Status >= 300 {
+			return false
+		}
+	case StateNotSent:
+		if r.Status != 0 || r.Usage != nil {
+			return false
+		}
+	case StateUnknown:
+	default:
+		return false
+	}
+	return r.ChargedTokens == t.charge(r.State, r.Usage)
+}
+
 // meter relays a response body and prices it from the upstream's own usage.
 //
 // Its ordering is the transform's bound: the send settles before the client
@@ -31,15 +69,16 @@ type meter struct {
 	ex     *exchange
 	sse    bool
 
-	held      []byte // read from upstream, not yet released
-	scanned   int    // bytes of held already observed, whole lines only
-	out       []byte // released to the client
-	model     string
-	usage     *Usage
-	finishing bool // a chunk carried a finish_reason: hold the tail
-	done      bool // the stream sent its terminating [DONE]
-	opaque    bool // a line or body was too long to read; the send has settled
-	err       error
+	held       []byte // read from upstream, not yet released
+	scanned    int    // bytes of held already observed, whole lines only
+	out        []byte // released to the client
+	model      string
+	usage      *Usage
+	finishing  bool // a chunk carried a finish_reason: hold the tail
+	done       bool // the stream sent its terminating [DONE]
+	finalUsage bool // the last complete chunk supplied a matching token total
+	opaque     bool // a line or body was too long to read; the send has settled
+	err        error
 }
 
 func newMeter(src io.Reader, closer io.Closer, ex *exchange, sse bool) *meter {
@@ -137,6 +176,8 @@ func (m *meter) finish(broken string) {
 	switch {
 	case broken != "":
 		m.ex.settle(StateUnknown, m.ex.status, m.model, m.usage, broken)
+	case m.ex.account.terms.Tokens != nil && ((!m.done && m.sse) || !m.finalUsage):
+		m.ex.settle(StateUnknown, m.ex.status, m.model, m.usage, "unconfirmed_usage")
 	case m.usage != nil:
 		m.ex.settle(StateSettled, m.ex.status, m.model, m.usage, "")
 	default:
@@ -155,8 +196,9 @@ type chunk struct {
 // wireUsage is the OpenAI-compatible usage object; prompt_tokens includes the
 // cached tokens, and completion_tokens includes reasoning.
 type wireUsage struct {
-	PromptTokens        *int64 `json:"prompt_tokens"`
-	CompletionTokens    *int64 `json:"completion_tokens"`
+	TotalTokens         json.RawMessage `json:"total_tokens"`
+	PromptTokens        *int64          `json:"prompt_tokens"`
+	CompletionTokens    *int64          `json:"completion_tokens"`
 	PromptTokensDetails *struct {
 		CachedTokens int64 `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
@@ -177,6 +219,7 @@ func (m *meter) observeLine(line []byte) {
 }
 
 func (m *meter) observeJSON(data []byte) {
+	m.finalUsage = false
 	var c chunk
 	if json.Unmarshal(data, &c) != nil {
 		return
@@ -193,6 +236,15 @@ func (m *meter) observeJSON(data []byte) {
 		usage := &Usage{Input: *u.PromptTokens, Output: *u.CompletionTokens}
 		if u.PromptTokensDetails != nil {
 			usage.CachedInput = u.PromptTokensDetails.CachedTokens
+		}
+		if t := m.ex.account.terms.Tokens; t != nil {
+			var total *int64
+			m.finalUsage = usage.valid() && json.Unmarshal(u.TotalTokens, &total) == nil && total != nil && *total == usage.Input+usage.Output
+			if m.usage != nil && t.charge(StateSettled, m.usage) > t.charge(StateSettled, usage) {
+				// Do not release a reservation against a regressing usage snapshot.
+				m.finalUsage = false
+				return
+			}
 		}
 		m.usage = usage
 	}

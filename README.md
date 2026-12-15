@@ -585,9 +585,10 @@ iron-proxy.
 
 ### Send budget
 
-`send_budget` is a hard spending bound enforced where a credential leaves the
-box. Each budget is one authorization: a limit in micro-USD, rates per model,
-and the rules that name its metered requests.
+`send_budget` meters requests at the sandbox boundary. Each authorization
+has one ledger for every matching request, including retries and calls from
+child sessions. Use either monetary terms or token terms. The monetary form
+prices responses and stops admitting sends after reaching its limit.
 
 ```yaml
 transforms:
@@ -633,9 +634,47 @@ transforms:
   (`terms_changed`). With `ledger_must_exist`, a missing ledger fences it
   (`ledger_missing`).
 
-The bound is on real spend only when `unknown_send_micros` is at least the
-most one send can cost on the route: a full context at the input rate plus a
-full answer at the output rate.
+A monetary limit can be exceeded by the cost of up to `max_in_flight`
+sends. Set `unknown_send_micros` to cover at least one full context and
+one full answer at the highest applicable rates.
+
+#### Reserving tokens before dispatch
+
+For a token authorization replace `limit_micros`, `unknown_send_micros`
+and `models` with a single `tokens` block. For example, a route with a
+verified upper bound of 10,000 chargeable tokens per send might use
+
+```yaml
+tokens:
+  limit: 50000
+  max_per_send: 10000
+```
+
+The issuer must establish this maximum for **every** request allowed on
+the route, including the full prompt, any generated reasoning, all answers
+and any provider-added work. An output cap alone cannot establish it.
+Leave the grant closed if no such bound is known. The proxy rejects a
+missing or nonpositive bound and a limit that cannot fund one reservation.
+Every credential route must go through the same authorization. Separate
+sandboxes need separate shares of a common grant.
+
+Each send reserves `max_per_send` before dispatch. A send waits while
+outstanding reservations take the available balance. As soon as the settled
+balance cannot fund another reservation the proxy fences the route with
+`token_limit`. A usable OpenAI-compatible terminal usage receipt charges
+`prompt_tokens - prompt_tokens_details.cached_tokens + completion_tokens`.
+A missing cache split credits no cache hits. The token total must agree and
+a stream must also end with `[DONE]`.
+
+Only a proven unsent request releases its full reservation without usage.
+Interrupted sends, non-success responses, incomplete usage and incomplete
+streams retain at least the whole reservation. If observed usage exceeds
+the stated maximum, the receipt preserves it and `token_bound_exceeded`
+stops further admission. The issuer's assumed bound has already failed.
+Restart with `ledger_must_exist: true` and the identical rules and terms.
+The receipt separates `proven_tokens`, `unknown_tokens` and
+`reserved_tokens`. An unreadable ledger withholds these totals and
+cannot certify quiescence.
 
 ### Judge
 
