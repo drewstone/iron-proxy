@@ -546,6 +546,12 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	// section 8.7). A request net/http would also resend after a write keeps
 	// an opaque body, so a POST that may have been processed is never resent.
 	upstreamBody := reqBody.StreamingReader()
+	// net/http checks for extra bytes after writing ContentLength. On a fast
+	// response that read can race the server closing the inbound body and
+	// abort a valid upstream response. The server already frames this stream.
+	if reqBodyLen < 0 && r.ContentLength > 0 {
+		upstreamBody = io.LimitReader(upstreamBody, r.ContentLength)
+	}
 	if _, buffered := upstreamBody.(*bytes.Reader); !buffered || resentAfterWrite(r) {
 		upstreamBody = io.NopCloser(upstreamBody)
 	}

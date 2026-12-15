@@ -13,6 +13,47 @@ import (
 // Larger input passes through unparsed and its send settles as unknown.
 const maxLine = 4 << 20
 
+func (u *Usage) valid() bool {
+	return u != nil && u.Input >= 0 && u.Output >= 0 && u.Input <= maxTokens && u.Output <= maxTokens && u.CachedInput >= 0 && u.CachedInput <= u.Input
+}
+
+// Only the upstream's reported cache hits get credit. A missing split
+// charges the whole prompt. An incomplete exchange retains at least its
+// full reservation, including on replay.
+func (t TokenTerms) charge(state string, u *Usage) int64 {
+	if state == StateNotSent {
+		return 0
+	}
+	var n int64
+	if u.valid() {
+		n = u.Input - u.CachedInput + u.Output
+	}
+	if state == StateUnknown {
+		return max(n, t.MaxPerSend)
+	}
+	return n
+}
+
+func (t TokenTerms) validRecord(r *record) bool {
+	switch r.State {
+	case StateSettled:
+		if !r.Usage.valid() || r.Status < 200 || r.Status >= 300 {
+			return false
+		}
+	case StateNotSent:
+		if r.Status != 0 || r.Usage != nil {
+			return false
+		}
+	case StateUnknown:
+		if r.Usage == nil && r.ChargedTokens > t.MaxPerSend {
+			return r.validFloor()
+		}
+	default:
+		return false
+	}
+	return r.ChargedTokens == t.charge(r.State, r.Usage)
+}
+
 // meter relays a response body and prices it from the upstream's own usage.
 //
 // Its ordering is the transform's bound: the send settles before the client
@@ -31,15 +72,21 @@ type meter struct {
 	ex     *exchange
 	sse    bool
 
-	held      []byte // read from upstream, not yet released
-	scanned   int    // bytes of held already observed, whole lines only
-	out       []byte // released to the client
-	model     string
-	usage     *Usage
-	finishing bool // a chunk carried a finish_reason: hold the tail
-	done      bool // the stream sent its terminating [DONE]
-	opaque    bool // a line or body was too long to read; the send has settled
-	err       error
+	held       []byte // read from upstream, not yet released
+	scanned    int    // bytes of held already observed, whole lines only
+	out        []byte // released to the client
+	model      string
+	usage      *Usage
+	finishing  bool // a chunk carried a finish_reason: hold the tail
+	done       bool // the stream sent its terminating [DONE]
+	uncertain  bool // a stream error cannot be cleared by a later usage chunk
+	finalUsage bool // the last complete chunk supplied a matching token total
+	opaque     bool // a line or body was too long to read; the send has settled
+	err        error
+
+	// Cumulative floors include partial reports. Never add counters
+	// from different chunks to invent a terminal split.
+	promptFloor, freshFloor, outputFloor int64
 }
 
 func newMeter(src io.Reader, closer io.Closer, ex *exchange, sse bool) *meter {
@@ -73,7 +120,7 @@ func (m *meter) fill() {
 	case len(m.held) > maxLine:
 		m.giveUp()
 	}
-	if err == nil {
+	if err == nil || m.err != nil {
 		return
 	}
 	switch {
@@ -84,12 +131,17 @@ func (m *meter) fill() {
 		} else {
 			m.observeJSON(m.held)
 		}
+		if m.err != nil {
+			return
+		}
 		m.finish("")
 	default:
 		m.finish("stream_broken")
 	}
-	m.release(len(m.held))
-	m.err = err
+	if m.err == nil {
+		m.release(len(m.held))
+		m.err = err
+	}
 }
 
 // releaseLines observes each complete line it has not yet read and releases
@@ -103,6 +155,9 @@ func (m *meter) releaseLines() {
 		}
 		end := m.scanned + nl
 		m.observeLine(m.held[m.scanned:end])
+		if m.err != nil {
+			return
+		}
 		m.scanned = end + 1
 		if m.done {
 			m.finish("")
@@ -121,32 +176,45 @@ func (m *meter) releaseLines() {
 // giveUp settles a body the meter cannot read before releasing what it holds.
 func (m *meter) giveUp() {
 	m.opaque = true
-	m.ex.settle(StateUnknown, m.ex.status, m.model, m.usage, "unreadable_body")
+	m.finish("unreadable_body")
 	m.release(len(m.held))
 }
 
 // release moves the first n held bytes to out.
 func (m *meter) release(n int) {
+	if m.err != nil {
+		return
+	}
 	m.out = append(m.out, m.held[:n]...)
 	m.held = append([]byte(nil), m.held[n:]...)
 	m.scanned = max(m.scanned-n, 0)
 }
 
 // finish settles the send from what the body showed.
-func (m *meter) finish(broken string) {
+func (m *meter) finish(reason string) {
+	state := StateUnknown
 	switch {
-	case broken != "":
-		m.ex.settle(StateUnknown, m.ex.status, m.model, m.usage, broken)
+	case reason != "":
+	case m.ex.account.terms.Tokens != nil && (m.uncertain || (!m.done && m.sse) || !m.finalUsage):
+		reason = "unconfirmed_usage"
 	case m.usage != nil:
-		m.ex.settle(StateSettled, m.ex.status, m.model, m.usage, "")
+		state = StateSettled
 	default:
-		m.ex.settle(StateUnknown, m.ex.status, m.model, nil, "no_usage")
+		reason = "no_usage"
+	}
+	if err := m.ex.settle(state, m.ex.status, m.model, m.usage, reason); err != nil {
+		m.err = errMeterWrite
 	}
 }
 
+// Do not return filesystem details to a client or relay bytes whose charge
+// could not be made durable.
+var errMeterWrite = errors.New("model usage could not be recorded")
+
 type chunk struct {
-	Model   string     `json:"model"`
-	Usage   *wireUsage `json:"usage"`
+	Error   json.RawMessage `json:"error"`
+	Model   string          `json:"model"`
+	Usage   *wireUsage      `json:"usage"`
 	Choices []struct {
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
@@ -155,8 +223,9 @@ type chunk struct {
 // wireUsage is the OpenAI-compatible usage object; prompt_tokens includes the
 // cached tokens, and completion_tokens includes reasoning.
 type wireUsage struct {
-	PromptTokens        *int64 `json:"prompt_tokens"`
-	CompletionTokens    *int64 `json:"completion_tokens"`
+	TotalTokens         json.RawMessage `json:"total_tokens"`
+	PromptTokens        *int64          `json:"prompt_tokens"`
+	CompletionTokens    *int64          `json:"completion_tokens"`
 	PromptTokensDetails *struct {
 		CachedTokens int64 `json:"cached_tokens"`
 	} `json:"prompt_tokens_details"`
@@ -164,6 +233,9 @@ type wireUsage struct {
 
 func (m *meter) observeLine(line []byte) {
 	line = bytes.TrimSpace(line)
+	if event, ok := bytes.CutPrefix(line, []byte("event:")); ok && bytes.Equal(bytes.TrimSpace(event), []byte("error")) {
+		m.uncertain = true
+	}
 	data, ok := bytes.CutPrefix(line, []byte("data:"))
 	if !ok {
 		return
@@ -177,9 +249,16 @@ func (m *meter) observeLine(line []byte) {
 }
 
 func (m *meter) observeJSON(data []byte) {
+	m.finalUsage = false
 	var c chunk
 	if json.Unmarshal(data, &c) != nil {
+		m.uncertain = true
 		return
+	}
+	// Some compatible endpoints send an error envelope inside HTTP 200.
+	// Its usage is evidence of work, never proof that the count is final.
+	if len(c.Error) > 0 && !bytes.Equal(c.Error, []byte("null")) {
+		m.uncertain = true
 	}
 	if c.Model != "" {
 		m.model = c.Model
@@ -187,14 +266,78 @@ func (m *meter) observeJSON(data []byte) {
 	for _, choice := range c.Choices {
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
 			m.finishing = true
+			if *choice.FinishReason == "error" {
+				m.uncertain = true
+			}
 		}
 	}
-	if u := c.Usage; u != nil && u.PromptTokens != nil && u.CompletionTokens != nil {
-		usage := &Usage{Input: *u.PromptTokens, Output: *u.CompletionTokens}
-		if u.PromptTokensDetails != nil {
-			usage.CachedInput = u.PromptTokensDetails.CachedTokens
+	u := c.Usage
+	if u == nil {
+		return
+	}
+	t := m.ex.account.terms.Tokens
+	if t != nil {
+		// Even when a total grows, a component may have regressed.
+		in, out, cache := u.PromptTokens, u.CompletionTokens, u.cached()
+		inputOK := in != nil && *in <= maxTokens && cache >= 0 && cache <= *in
+		outputOK := out != nil && *out >= 0 && *out <= maxTokens
+		if inputOK {
+			m.observeCounter(&m.promptFloor, *in)
+			m.observeCounter(&m.freshFloor, *in-cache)
 		}
-		m.usage = usage
+		if outputOK {
+			m.observeCounter(&m.outputFloor, *out)
+		}
+		if !inputOK || !outputOK {
+			if (in != nil && !inputOK) || (out != nil && !outputOK) {
+				m.uncertain = true
+			}
+			// One valid counter may exceed the maximum on its own.
+			if outputOK {
+				m.observeFloor(&record{ChargedTokens: *out, Reason: "output_floor"})
+			} else if inputOK {
+				m.observeFloor(&record{ChargedTokens: *in - cache, Reason: "input_floor"})
+			}
+			return
+		}
+	} else if u.PromptTokens == nil || u.CompletionTokens == nil {
+		return
+	}
+	usage := &Usage{Input: *u.PromptTokens, Output: *u.CompletionTokens, CachedInput: u.cached()}
+	if t != nil {
+		n := t.charge(StateSettled, usage)
+		m.observeFloor(&record{ChargedTokens: n, Usage: usage})
+		var total *int64
+		m.finalUsage = json.Unmarshal(u.TotalTokens, &total) == nil && total != nil && *total == usage.Input+usage.Output
+		if t.charge(StateSettled, m.usage) > n {
+			// Do not release a reservation against a regressing usage snapshot.
+			m.uncertain = true
+			return
+		}
+	}
+	m.usage = usage
+}
+
+func (u *wireUsage) cached() int64 {
+	if u.PromptTokensDetails == nil {
+		return 0
+	}
+	return u.PromptTokensDetails.CachedTokens
+}
+
+func (m *meter) observeCounter(floor *int64, n int64) {
+	if n < *floor {
+		m.uncertain = true
+		return
+	}
+	*floor = n
+}
+
+func (m *meter) observeFloor(r *record) {
+	if r.ChargedTokens > m.ex.account.terms.Tokens.MaxPerSend {
+		if err := m.ex.account.observeOverrun(m.ex.send, r); err != nil {
+			m.err = errMeterWrite
+		}
 	}
 }
 

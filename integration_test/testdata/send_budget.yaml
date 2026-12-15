@@ -27,13 +27,19 @@ transforms:
             - host: "host-a.test"
               methods: ["POST"]
               paths: ["/api/coding/paas/v4/*"]
+          ledger: "{{.Ledger}}"
+          ledger_must_exist: {{.MustExist}}
+          {{if .Tokens}}
+          request_digest: "{{.Digest}}"
+          tokens: {limit: {{.Tokens.limit}}, max_per_send: {{.Tokens.bound}}}
+          max_in_flight: 2
+          {{else}}
           limit_micros: 3000
           unknown_send_micros: 5000
           max_in_flight: 1
-          ledger: "{{.Ledger}}"
-          ledger_must_exist: {{.MustExist}}
           models:
             glm-5.3-flash: {input: 1000000, cached_input: 100000, output: 2000000}
+          {{end}}
 
 management:
   listen: "127.0.0.1:0"

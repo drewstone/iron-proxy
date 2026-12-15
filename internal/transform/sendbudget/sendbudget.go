@@ -15,7 +15,10 @@
 // credential reaches the upstream only on a metered send. Put the transform
 // after every transform that may refuse a request or set Accept-Encoding.
 //
-// The bound it keeps: a send settles before the client can read the end of
+// Token terms reserve a route-wide maximum per send under the account lock.
+// The proxy only releases the unused part against a complete usage receipt.
+//
+// For monetary terms a send settles before the client can read the end of
 // its response, and an event stream's tail from its first finish_reason on is
 // held until then, so no request that depends on the crossing response is
 // admitted; at most max_in_flight sends, the crossing one included, are
@@ -27,6 +30,8 @@ package sendbudget
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -47,6 +52,8 @@ func init() {
 }
 
 type budgetConfig struct {
+	RequestDigest     string                 `yaml:"request_digest"`
+	Tokens            *TokenTerms            `yaml:"tokens"`
 	Authorization     string                 `yaml:"authorization"`
 	Rules             []hostmatch.RuleConfig `yaml:"rules"`
 	LimitMicros       int64                  `yaml:"limit_micros"`
@@ -103,6 +110,12 @@ func newFromConfig(c config, now func() time.Time) (*SendBudget, error) {
 		if !validID(b.Authorization) {
 			return nil, fmt.Errorf("%s: authorization must be 1-128 characters of [A-Za-z0-9._:-]", prefix)
 		}
+		if b.RequestDigest != "" {
+			value, err := hex.DecodeString(strings.TrimPrefix(b.RequestDigest, "sha256:"))
+			if err != nil || len(value) != sha256.Size || b.RequestDigest != "sha256:"+hex.EncodeToString(value) {
+				return nil, fmt.Errorf("%s: request_digest must be a sha256 digest", prefix)
+			}
+		}
 		if seen[b.Authorization] {
 			return nil, fmt.Errorf("%s: authorization %q is listed twice", prefix, b.Authorization)
 		}
@@ -122,11 +135,34 @@ func newFromConfig(c config, now func() time.Time) (*SendBudget, error) {
 		if err != nil {
 			return nil, err
 		}
-		if b.LimitMicros <= 0 || b.UnknownSendMicros <= 0 || b.MaxInFlight <= 0 {
-			return nil, fmt.Errorf("%s: limit_micros, unknown_send_micros and max_in_flight must be positive", prefix)
+		if b.MaxInFlight <= 0 {
+			return nil, fmt.Errorf("%s: max_in_flight must be positive", prefix)
 		}
-		if len(b.Models) == 0 {
-			return nil, fmt.Errorf("%s: at least one model rate is required", prefix)
+		var routeHash string
+		if t := b.Tokens; t != nil {
+			// Exclusive units also make token configs fail on old proxies,
+			// which require a positive monetary limit and model prices.
+			if b.LimitMicros != 0 || b.UnknownSendMicros != 0 || b.Models != nil {
+				return nil, fmt.Errorf("%s: tokens cannot be combined with monetary terms", prefix)
+			}
+			if b.MaxInFlight > 64 {
+				return nil, fmt.Errorf("%s: max_in_flight exceeds 64 for token reservations", prefix)
+			}
+			if t.Limit <= 0 || t.Limit > (1<<53)-1 || t.MaxPerSend <= 0 || t.MaxPerSend > 2*maxTokens {
+				return nil, fmt.Errorf("%s: tokens requires a positive safe limit and max_per_send up to %d", prefix, 2*maxTokens)
+			}
+			if t.MaxPerSend > t.Limit {
+				return nil, fmt.Errorf("%s: token limit cannot cover even one max_per_send reservation", prefix)
+			}
+			data, _ := json.Marshal(b.Rules) // RuleConfig contains only strings, slices and booleans.
+			routeHash = fmt.Sprintf("%x", sha256.Sum256(data))
+		} else {
+			if b.LimitMicros <= 0 || b.UnknownSendMicros <= 0 {
+				return nil, fmt.Errorf("%s: limit_micros and unknown_send_micros must be positive", prefix)
+			}
+			if len(b.Models) == 0 {
+				return nil, fmt.Errorf("%s: at least one model rate is required", prefix)
+			}
 		}
 		models := make(map[string]Rate, len(b.Models))
 		for id, rate := range b.Models {
@@ -139,7 +175,11 @@ func newFromConfig(c config, now func() time.Time) (*SendBudget, error) {
 		if !strings.HasPrefix(b.Ledger, "/") {
 			return nil, fmt.Errorf("%s: ledger must be an absolute path", prefix)
 		}
-		terms := Terms{LimitMicros: b.LimitMicros, UnknownSendMicros: b.UnknownSendMicros, MaxInFlight: b.MaxInFlight, Models: models}
+		terms := Terms{
+			RequestDigest: b.RequestDigest, Tokens: b.Tokens, RouteHash: routeHash,
+			LimitMicros: b.LimitMicros, UnknownSendMicros: b.UnknownSendMicros,
+			MaxInFlight: b.MaxInFlight, Models: models,
+		}
 		openings = append(openings, opening{b: b, rules: rules, hosts: hosts, terms: terms})
 	}
 	out := &SendBudget{}
@@ -232,9 +272,9 @@ func (t *SendBudget) TransformResponse(_ context.Context, tctx *transform.Transf
 		return &transform.TransformResult{Action: transform.ActionContinue}, nil
 	}
 	switch {
-	case resp.StatusCode >= 300 && resp.StatusCode < 500:
+	case resp.StatusCode >= 300 && resp.StatusCode < 500 && ex.account.terms.Tokens == nil:
 		ex.settle(StateRefused, resp.StatusCode, "", nil, "upstream_refused")
-	case resp.StatusCode >= 500 || resp.StatusCode < 200:
+	case ex.account.terms.Tokens == nil && (resp.StatusCode >= 300 || resp.StatusCode < 200):
 		ex.settle(StateUnknown, resp.StatusCode, "", nil, "upstream_error")
 	case encoded(resp):
 		// A coded body cannot be priced; it settles before any of it reaches the client.
@@ -243,6 +283,9 @@ func (t *SendBudget) TransformResponse(_ context.Context, tctx *transform.Transf
 		ex.status = resp.StatusCode
 		body := transform.RequireBufferedBody(resp.Body)
 		m := newMeter(body.StreamingReader(), body, ex, isEventStream(resp))
+		// An error body can still report billable work. It can never
+		// establish a final token count.
+		m.uncertain = resp.StatusCode < 200 || resp.StatusCode >= 300
 		resp.Body = transform.NewBufferedBody(m, body.Limit())
 	}
 	tctx.Annotate("send", ex.send.Send)
@@ -286,8 +329,8 @@ func (e *exchange) end(reason string) {
 	e.settle(StateNotSent, 0, "", nil, "not_written")
 }
 
-func (e *exchange) settle(state string, status int, model string, usage *Usage, reason string) {
-	e.account.settle(e.send, state, status, model, usage, reason)
+func (e *exchange) settle(state string, status int, model string, usage *Usage, reason string) error {
+	return e.account.settle(e.send, state, status, model, usage, reason)
 }
 
 func isWebSocketUpgrade(req *http.Request) bool {
@@ -312,20 +355,28 @@ func encoded(resp *http.Response) bool {
 // refuse answers a request the authorization does not admit. The proxy sends
 // nothing upstream, and 403 is a status OpenAI-compatible clients do not retry.
 func refuse(tctx *transform.TransformContext, req *http.Request, a *account, reason string) *transform.TransformResult {
-	limit, proven, unknown, fenceReason := a.totals()
 	tctx.Annotate("authorization", a.id)
 	tctx.Annotate("refused", reason)
-	body, _ := json.Marshal(map[string]any{ // a map of strings and integers always encodes
-		"code":           "MODEL_SEND_BUDGET_REFUSED",
-		"reason":         reason,
-		"authorization":  a.id,
-		"limit_micros":   limit,
-		"spent_micros":   proven + unknown,
-		"unknown_micros": unknown,
-		"fence_reason":   fenceReason,
-		"policy":         "send_budget",
-		"nextStep":       "This sandbox's model spending authorization admits no further request; the caller reads its receipt.",
-	})
+	a.mu.Lock()
+	fields := map[string]any{
+		"code":          "MODEL_SEND_BUDGET_REFUSED",
+		"reason":        reason,
+		"authorization": a.id,
+		"fence_reason":  a.reason,
+		"policy":        "send_budget",
+		"nextStep":      "This sandbox's model spending authorization admits no further request; the caller reads its receipt.",
+	}
+	if t := a.terms.Tokens; t != nil {
+		fields["limit_tokens"] = t.Limit
+		if !a.broken {
+			fields["spent_tokens"], fields["unknown_tokens"] = a.spent(), a.unknown
+			fields["reserved_tokens"] = int64(a.inFlight) * t.MaxPerSend
+		}
+	} else {
+		fields["limit_micros"], fields["spent_micros"], fields["unknown_micros"] = a.terms.LimitMicros, a.spent(), a.unknown
+	}
+	a.mu.Unlock()
+	body, _ := json.Marshal(fields) // String keys with integer and string values always encode.
 	return &transform.TransformResult{
 		Action: transform.ActionReject,
 		Response: &http.Response{
