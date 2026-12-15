@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -31,11 +33,16 @@ func TestSendBudget(t *testing.T) {
 
 	var received atomic.Int64
 	var streamError, holdStream atomic.Bool
+	var special atomic.Pointer[http.HandlerFunc]
 	const running = "data: " + `{"usage":{"prompt_tokens":1000,"completion_tokens":550,"total_tokens":1550}}` + "\n\n" +
 		"data: " + `{"usage":{"prompt_tokens":1000,"completion_tokens":600,"total_tokens":1600}}` + "\n\n"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body) // the request content does not matter here
 		received.Add(1)
+		if handler := special.Load(); handler != nil {
+			(*handler)(w, r)
+			return
+		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		if holdStream.Load() {
 			_, _ = io.WriteString(w, running)
@@ -77,6 +84,9 @@ func TestSendBudget(t *testing.T) {
 		defer resp.Body.Close()
 		body, err := io.ReadAll(resp.Body)
 		require.NoError(t, err)
+		if resp.StatusCode >= 500 {
+			t.Logf("HTTP %d from the local gateway: %.120s", resp.StatusCode, body)
+		}
 		return resp.StatusCode, string(body)
 	}
 	type receipt struct {
@@ -294,6 +304,93 @@ func TestSendBudget(t *testing.T) {
 		require.Equal(t, http.StatusForbidden, status)
 	}
 	holdStream.Store(false)
+
+	// An unsuccessful response may still show usage. A partial report
+	// proves only a floor, never the missing half of the split.
+	cases := []struct {
+		name   string
+		status int
+		data   string
+		want   int64
+	}{
+		{"full_error", 429, `{"usage":{"prompt_tokens":1000,"completion_tokens":800,"total_tokens":1800}}`, 1800},
+		{"output_only", 503, `{"usage":{"completion_tokens":1650}}`, 1650},
+		{"input_only", 200, `{"usage":{"prompt_tokens":2000,"prompt_tokens_details":{"cached_tokens":250}}}`, 1750},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			stop()
+			ledger = filepath.Join(tmpDir, tc.name+".jsonl")
+			reply := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, tc.data) // the client below checks the complete body
+			})
+			special.Store(&reply)
+			p, mgmt = start(false)
+			status, body := post(p)
+			require.Equal(t, tc.status, status)
+			require.JSONEq(t, tc.data, body)
+			stop()
+			p, mgmt = start(true)
+			row := receipts(mgmt)[0]
+			require.True(t, row.Quiescent)
+			require.Equal(t, "token_bound_exceeded", row.FenceReason)
+			require.Zero(t, row.ProvenTokens)
+			require.Equal(t, tc.want, row.UnknownTokens)
+			require.Equal(t, "unknown", row.Sends[0].State)
+			if tc.name != "full_error" {
+				require.Nil(t, row.Sends[0].Usage)
+			}
+		})
+	}
+	// Limit just this test process's child, after the send has reached the
+	// gateway. The next ledger append must fail before the client sees it.
+	if runtime.GOOS == "linux" {
+		stop()
+		ledger = filepath.Join(tmpDir, "full-ledger.jsonl")
+		p, mgmt = start(false)
+		pid := fmt.Sprint(p.cmd.Process.Pid)
+		limited := make(chan error, 1)
+		reply := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			info, err := os.Stat(ledger)
+			if err == nil {
+				err = exec.CommandContext(r.Context(), "prlimit", "--pid", pid, fmt.Sprintf("--fsize=%d", info.Size())).Run()
+			}
+			limited <- err
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = io.WriteString(w, running+"data: [DONE]\n\n") // the client must not receive these bytes
+		})
+		special.Store(&reply)
+		req, err := http.NewRequest(http.MethodPost, "http://"+p.HTTPAddr+"/api/coding/paas/v4/chat/completions", strings.NewReader("{}"))
+		require.NoError(t, err)
+		req.Host = modelHost
+		resp, sendErr := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		select {
+		case err := <-limited:
+			require.NoError(t, err)
+		case <-time.After(5 * time.Second):
+			t.Fatal("request never reached the local gateway")
+		}
+		if sendErr == nil {
+			b, readErr := io.ReadAll(resp.Body)
+			require.NoError(t, resp.Body.Close())
+			t.Logf("failed ledger response status %d, read error %v", resp.StatusCode, readErr)
+			require.NotContains(t, string(b), "prompt_tokens")
+			require.NotContains(t, string(b), "[DONE]")
+		}
+		_, wire := management(mgmt, http.MethodGet, "/v1/send-budgets", "")
+		require.NotContains(t, string(wire), "proven_tokens")
+		stop()
+		p, mgmt = start(true)
+		recovered := receipts(mgmt)[0]
+		require.Equal(t, "interrupted_admission", recovered.FenceReason)
+		require.EqualValues(t, 1500, recovered.UnknownTokens)
+		require.True(t, recovered.Quiescent)
+		status, _ = post(p)
+		require.Equal(t, http.StatusForbidden, status)
+	}
+	special.Store(nil)
 
 	// Two incomplete HTTP bodies keep both admissions alive. Kill the
 	// actual process and verify both liabilities survive in full.

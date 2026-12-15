@@ -274,7 +274,7 @@ func (t *SendBudget) TransformResponse(_ context.Context, tctx *transform.Transf
 	switch {
 	case resp.StatusCode >= 300 && resp.StatusCode < 500 && ex.account.terms.Tokens == nil:
 		ex.settle(StateRefused, resp.StatusCode, "", nil, "upstream_refused")
-	case resp.StatusCode >= 300 || resp.StatusCode < 200:
+	case ex.account.terms.Tokens == nil && (resp.StatusCode >= 300 || resp.StatusCode < 200):
 		ex.settle(StateUnknown, resp.StatusCode, "", nil, "upstream_error")
 	case encoded(resp):
 		// A coded body cannot be priced; it settles before any of it reaches the client.
@@ -283,6 +283,9 @@ func (t *SendBudget) TransformResponse(_ context.Context, tctx *transform.Transf
 		ex.status = resp.StatusCode
 		body := transform.RequireBufferedBody(resp.Body)
 		m := newMeter(body.StreamingReader(), body, ex, isEventStream(resp))
+		// An error body can still report billable work. It can never
+		// establish a final token count.
+		m.uncertain = resp.StatusCode < 200 || resp.StatusCode >= 300
 		resp.Body = transform.NewBufferedBody(m, body.Limit())
 	}
 	tctx.Annotate("send", ex.send.Send)
@@ -326,8 +329,8 @@ func (e *exchange) end(reason string) {
 	e.settle(StateNotSent, 0, "", nil, "not_written")
 }
 
-func (e *exchange) settle(state string, status int, model string, usage *Usage, reason string) {
-	e.account.settle(e.send, state, status, model, usage, reason)
+func (e *exchange) settle(state string, status int, model string, usage *Usage, reason string) error {
+	return e.account.settle(e.send, state, status, model, usage, reason)
 }
 
 func isWebSocketUpgrade(req *http.Request) bool {

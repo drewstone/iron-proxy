@@ -677,7 +677,17 @@ the stated maximum, the receipt preserves it and `token_bound_exceeded`
 stops further admission. The ledger records each increase above that
 maximum before forwarding the corresponding stream chunk. The reservation
 stays open until the stream ends. On interruption or restart the highest
-observed excess counts toward the unknown charge.
+recorded excess counts toward the unknown charge. A partial usage report
+above the maximum contributes a lower bound with reason `input_floor` or
+`output_floor`. The missing counter stays absent. A non-success response can
+establish a lower bound even when it reports both counters.
+
+If recording an increase fails, the meter withholds the affected bytes.
+After an unclean stop, an outstanding token admission can reflect a lost
+write. Recovery preserves the last durable liability and closes admission
+before settling the interrupted send. A lower bound in unknown usage
+cannot authorize another send from the apparent remainder.
+
 Restart with `ledger_must_exist: true` and the identical rules and terms.
 The receipt separates `proven_tokens`, `unknown_tokens` and
 `reserved_tokens`. An unreadable ledger withholds these totals and

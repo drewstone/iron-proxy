@@ -101,17 +101,17 @@ type record struct {
 
 // SendReceipt is one physical send as the issuer knows it.
 type SendReceipt struct {
-	overrun       *Usage // highest observed violation while a stream is still open
-	ChargedTokens int64  `json:"charged_tokens,omitempty"`
-	Send          int64  `json:"send"`
-	State         string `json:"state"`
-	AdmittedAt    string `json:"admitted_at"`
-	SettledAt     string `json:"settled_at,omitempty"`
-	Status        int    `json:"status,omitempty"`
-	Model         string `json:"model,omitempty"`
-	Usage         *Usage `json:"usage,omitempty"`
-	CostMicros    int64  `json:"cost_micros"`
-	Reason        string `json:"reason,omitempty"`
+	overrun       *record // highest observed violation while a stream is still open
+	ChargedTokens int64   `json:"charged_tokens,omitempty"`
+	Send          int64   `json:"send"`
+	State         string  `json:"state"`
+	AdmittedAt    string  `json:"admitted_at"`
+	SettledAt     string  `json:"settled_at,omitempty"`
+	Status        int     `json:"status,omitempty"`
+	Model         string  `json:"model,omitempty"`
+	Usage         *Usage  `json:"usage,omitempty"`
+	CostMicros    int64   `json:"cost_micros"`
+	Reason        string  `json:"reason,omitempty"`
 }
 
 // TokenTotals keeps reserved liability distinct from settled amounts. The
@@ -203,8 +203,7 @@ func openAccount(id, ledgerPath string, terms Terms, mustExist bool, now func() 
 			if s.State == StateInFlight {
 				r := &record{State: StateUnknown, CostMicros: a.terms.UnknownSendMicros, Reason: "ledger_unreadable"}
 				if t := a.terms.Tokens; t != nil {
-					r.Usage = s.overrun
-					r.ChargedTokens = t.charge(StateUnknown, r.Usage)
+					t.chargeRecord(s, r)
 				}
 				a.applySettle(s, r)
 			}
@@ -285,18 +284,26 @@ func (a *account) load(path string, mustExist bool) error {
 			}
 		case "overrun":
 			s, t := a.sends[r.Send], a.terms.Tokens
-			if s == nil || s.State != StateInFlight || t == nil ||
-				t.charge(StateSettled, r.Usage) <= t.charge(StateUnknown, s.overrun) {
+			if s == nil || s.State != StateInFlight || t == nil {
+				return fmt.Errorf("ledger violation %d has no outstanding reservation", r.Send)
+			}
+			// Earlier entries with both counters carried just usage.
+			if r.ChargedTokens == 0 {
+				r.ChargedTokens = t.charge(StateSettled, r.Usage)
+			}
+			if !r.validFloor() || r.ChargedTokens <= s.liability(t) {
 				return fmt.Errorf("ledger violation %d has no increased liability", r.Send)
 			}
-			a.applyOverrun(s, r.Usage)
+			a.applyOverrun(s, &r)
 		case "settle":
 			s := a.sends[r.Send]
 			if s == nil || s.State != StateInFlight {
 				return fmt.Errorf("ledger settles send %d it never admitted", r.Send)
 			}
 			if t := a.terms.Tokens; t != nil && (!t.validRecord(&r) || r.CostMicros != 0 ||
-				r.ChargedTokens < t.charge(StateSettled, s.overrun)) {
+				s.overrun != nil && r.ChargedTokens < s.overrun.ChargedTokens ||
+				r.ChargedTokens > t.MaxPerSend && r.Usage == nil &&
+					(s.overrun == nil || s.overrun.Reason != r.Reason || s.overrun.ChargedTokens != r.ChargedTokens)) {
 				return fmt.Errorf("ledger settlement %d has invalid token usage", r.Send)
 			}
 			a.applySettle(s, &r)
@@ -332,9 +339,23 @@ func (a *account) load(path string, mustExist bool) error {
 			return errors.Join(err, closeErr)
 		}
 	}
+	// An interrupted token admission could also be a failed write of an
+	// observed overrun. Its last durable amount is a floor. Do not use the
+	// apparent remainder to authorize new work, even after another restart.
+	if a.terms.Tokens != nil && a.inFlight != 0 && !a.fenced {
+		reason := "interrupted_admission"
+		if a.exceeded != 0 {
+			reason = "token_bound_exceeded"
+		}
+		if err := a.fenceLocked(reason, a.exceeded); err != nil {
+			return err
+		}
+	}
 	for _, s := range a.sortedSends() {
 		if s.State == StateInFlight {
-			a.settleLocked(s, StateUnknown, 0, "", nil, "proxy_restarted")
+			if err := a.settleLocked(s, StateUnknown, 0, "", nil, "proxy_restarted"); err != nil {
+				return err
+			}
 		}
 	}
 	if a.terms.Tokens != nil {
@@ -450,49 +471,78 @@ func (a *account) admit(ctx context.Context) (*SendReceipt, error) {
 	}
 }
 
-// Keep a contradicted maximum even if delivery or the process stops before
-// the next Read. Ordinary running usage never writes an extra ledger row.
-// The send remains in flight until settlement, so a fence cannot certify it
-// quiescent while the provider can still increase the observed floor.
-func (a *account) observeOverrun(s *SendReceipt, u *Usage) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	t := a.terms.Tokens
-	if s.State != StateInFlight || t.charge(StateSettled, u) <= t.charge(StateUnknown, s.overrun) {
-		return
+func (s *SendReceipt) liability(t *TokenTerms) int64 {
+	if s.overrun != nil {
+		return s.overrun.ChargedTokens
 	}
-	_ = a.appendRecord(&record{Type: "overrun", Send: s.Send, Usage: u}) // failure marks the ledger broken
-	a.applyOverrun(s, u)
-	a.checkLimit(s.Send)
+	return t.MaxPerSend
 }
 
-func (a *account) applyOverrun(s *SendReceipt, u *Usage) {
-	s.overrun = u
+// A partial count establishes a floor, never a complete usage split.
+func (r *record) validFloor() bool {
+	if r.Usage != nil {
+		return r.Usage.valid() && r.ChargedTokens == r.Usage.Input-r.Usage.CachedInput+r.Usage.Output
+	}
+	return (r.Reason == "input_floor" || r.Reason == "output_floor") &&
+		r.ChargedTokens > 0 && r.ChargedTokens <= maxTokens
+}
+
+// An overrun stays in flight until settlement. Persist each increase
+// before releasing the bytes that reported it.
+func (a *account) observeOverrun(s *SendReceipt, floor *record) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if s.State != StateInFlight || a.broken {
+		return errors.New("token liability cannot be recorded")
+	}
+	if floor.ChargedTokens <= s.liability(a.terms.Tokens) {
+		return nil
+	}
+	floor.Type, floor.Send = "overrun", s.Send
+	if err := a.appendRecord(floor); err != nil {
+		a.signal()
+		return err
+	}
+	a.applyOverrun(s, floor)
+	a.checkLimit(s.Send)
+	return nil
+}
+
+func (a *account) applyOverrun(s *SendReceipt, floor *record) {
+	s.overrun = floor
 	if a.exceeded == 0 {
 		a.exceeded = s.Send
 	}
 }
 
+func (t TokenTerms) chargeRecord(s *SendReceipt, r *record) {
+	if prior := s.overrun; prior != nil && t.charge(StateSettled, r.Usage) < prior.ChargedTokens {
+		r.State, r.Usage, r.ChargedTokens = StateUnknown, prior.Usage, prior.ChargedTokens
+		if prior.Usage == nil {
+			r.Reason = prior.Reason
+		}
+		return
+	}
+	if r.State == StateSettled && !r.Usage.valid() {
+		r.State, r.Reason = StateUnknown, "invalid_usage"
+	}
+	r.ChargedTokens = t.charge(r.State, r.Usage)
+}
+
 // settle records how a send ended. The first settlement wins.
-func (a *account) settle(s *SendReceipt, state string, status int, model string, usage *Usage, reason string) {
+func (a *account) settle(s *SendReceipt, state string, status int, model string, usage *Usage, reason string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if s.State != StateInFlight {
-		return
+		return nil
 	}
-	a.settleLocked(s, state, status, model, usage, reason)
+	return a.settleLocked(s, state, status, model, usage, reason)
 }
 
-func (a *account) settleLocked(s *SendReceipt, state string, status int, model string, usage *Usage, reason string) {
+func (a *account) settleLocked(s *SendReceipt, state string, status int, model string, usage *Usage, reason string) error {
 	r := &record{Type: "settle", Send: s.Send, State: state, Status: status, Model: model, Usage: usage, Reason: reason}
 	if t := a.terms.Tokens; t != nil {
-		if t.charge(StateSettled, usage) < t.charge(StateSettled, s.overrun) {
-			r.State, r.Usage = StateUnknown, s.overrun
-		}
-		if state == StateSettled && !usage.valid() {
-			r.State, r.Reason = StateUnknown, "invalid_usage"
-		}
-		r.ChargedTokens = t.charge(r.State, r.Usage)
+		t.chargeRecord(s, r)
 	} else if state == StateSettled {
 		cost, ok := a.price(model, usage)
 		if ok {
@@ -508,13 +558,14 @@ func (a *account) settleLocked(s *SendReceipt, state string, status int, model s
 			r.CostMicros = cost
 		}
 	}
-	// A settlement the ledger cannot hold stays in memory; after a restart the
-	// send replays as admitted and unsettled, which settles it as unknown.
-	_ = a.appendRecord(r) // an observed excess is also durable before streaming it
+	// A failed write makes this ledger unavailable. Recovery will find
+	// either the full settlement or the outstanding admission.
+	err := a.appendRecord(r)
 	a.applySettle(s, r)
 	a.inFlight--
 	a.checkLimit(s.Send)
 	a.signal()
+	return err
 }
 
 func (a *account) applySettle(s *SendReceipt, r *record) {
