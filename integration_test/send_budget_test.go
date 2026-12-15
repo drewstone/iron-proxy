@@ -30,10 +30,15 @@ func TestSendBudget(t *testing.T) {
 	t.Setenv("IRON_SEND_BUDGET_ITEST_API_KEY", apiKey)
 
 	var received atomic.Int64
+	var streamError atomic.Bool
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body) // the request content does not matter here
 		received.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
+		if streamError.Load() {
+			// Keep the same HTTP 200 and valid terminal total as a full stream.
+			_, _ = fmt.Fprint(w, "data: {\"error\":{\"message\":\"interrupted\"}}\n\n")
+		}
 		_, _ = fmt.Fprint(w, "data: {\"model\":\"glm-5.3-flash\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"+
 			"data: {\"model\":\"glm-5.3-flash\",\"choices\":[],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":500,\"total_tokens\":1500,"+
 			"\"prompt_tokens_details\":{\"cached_tokens\":200}}}\n\ndata: [DONE]\n\n")
@@ -80,6 +85,9 @@ func TestSendBudget(t *testing.T) {
 		Sends          []struct {
 			Send  int64  `json:"send"`
 			State string `json:"state"`
+			Usage *struct {
+				Input int64 `json:"input"`
+			} `json:"usage"`
 		} `json:"sends"`
 	}
 	management := func(mgmt, method, path, body string) (int, []byte) {
@@ -200,6 +208,32 @@ func TestSendBudget(t *testing.T) {
 	status, _ = post(p)
 	require.Equal(t, http.StatusForbidden, status)
 	require.EqualValues(t, 4, received.Load())
+
+	// An error followed by usage and [DONE] still has unknown liability.
+	streamError.Store(true)
+	for _, bound := range []int64{1500, 1299} {
+		stop()
+		ledger = filepath.Join(tmpDir, fmt.Sprintf("error-%d.jsonl", bound))
+		tokens["bound"] = bound
+		p, mgmt = start(false)
+		status, body = post(p)
+		require.Equal(t, http.StatusOK, status, body)
+		require.Contains(t, body, "interrupted")
+		got = receipts(mgmt)
+		require.Len(t, got, 1)
+		require.Len(t, got[0].Sends, 1)
+		send := got[0].Sends[0]
+		require.Equal(t, "unknown", send.State)
+		require.NotNil(t, send.Usage)
+		require.EqualValues(t, 1000, send.Usage.Input)
+		require.Zero(t, got[0].ProvenTokens)
+		require.Equal(t, max(bound, 1300), got[0].UnknownTokens)
+		require.True(t, got[0].Quiescent)
+		if bound < 1300 {
+			require.Equal(t, "token_bound_exceeded", got[0].FenceReason)
+		}
+	}
+	streamError.Store(false)
 
 	// Two incomplete HTTP bodies keep both admissions alive. Kill the
 	// actual process and verify both liabilities survive in full.

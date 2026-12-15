@@ -76,6 +76,7 @@ type meter struct {
 	usage      *Usage
 	finishing  bool // a chunk carried a finish_reason: hold the tail
 	done       bool // the stream sent its terminating [DONE]
+	uncertain  bool // a stream error cannot be cleared by a later usage chunk
 	finalUsage bool // the last complete chunk supplied a matching token total
 	opaque     bool // a line or body was too long to read; the send has settled
 	err        error
@@ -176,7 +177,7 @@ func (m *meter) finish(broken string) {
 	switch {
 	case broken != "":
 		m.ex.settle(StateUnknown, m.ex.status, m.model, m.usage, broken)
-	case m.ex.account.terms.Tokens != nil && ((!m.done && m.sse) || !m.finalUsage):
+	case m.ex.account.terms.Tokens != nil && (m.uncertain || (!m.done && m.sse) || !m.finalUsage):
 		m.ex.settle(StateUnknown, m.ex.status, m.model, m.usage, "unconfirmed_usage")
 	case m.usage != nil:
 		m.ex.settle(StateSettled, m.ex.status, m.model, m.usage, "")
@@ -186,8 +187,9 @@ func (m *meter) finish(broken string) {
 }
 
 type chunk struct {
-	Model   string     `json:"model"`
-	Usage   *wireUsage `json:"usage"`
+	Error   json.RawMessage `json:"error"`
+	Model   string          `json:"model"`
+	Usage   *wireUsage      `json:"usage"`
 	Choices []struct {
 		FinishReason *string `json:"finish_reason"`
 	} `json:"choices"`
@@ -206,6 +208,9 @@ type wireUsage struct {
 
 func (m *meter) observeLine(line []byte) {
 	line = bytes.TrimSpace(line)
+	if event, ok := bytes.CutPrefix(line, []byte("event:")); ok && bytes.Equal(bytes.TrimSpace(event), []byte("error")) {
+		m.uncertain = true
+	}
 	data, ok := bytes.CutPrefix(line, []byte("data:"))
 	if !ok {
 		return
@@ -222,7 +227,13 @@ func (m *meter) observeJSON(data []byte) {
 	m.finalUsage = false
 	var c chunk
 	if json.Unmarshal(data, &c) != nil {
+		m.uncertain = true
 		return
+	}
+	// Some compatible endpoints send an error envelope inside HTTP 200.
+	// Its usage is evidence of work, never proof that the count is final.
+	if len(c.Error) > 0 && !bytes.Equal(c.Error, []byte("null")) {
+		m.uncertain = true
 	}
 	if c.Model != "" {
 		m.model = c.Model
@@ -230,6 +241,9 @@ func (m *meter) observeJSON(data []byte) {
 	for _, choice := range c.Choices {
 		if choice.FinishReason != nil && *choice.FinishReason != "" {
 			m.finishing = true
+			if *choice.FinishReason == "error" {
+				m.uncertain = true
+			}
 		}
 	}
 	if u := c.Usage; u != nil && u.PromptTokens != nil && u.CompletionTokens != nil {
@@ -242,7 +256,7 @@ func (m *meter) observeJSON(data []byte) {
 			m.finalUsage = usage.valid() && json.Unmarshal(u.TotalTokens, &total) == nil && total != nil && *total == usage.Input+usage.Output
 			if m.usage != nil && t.charge(StateSettled, m.usage) > t.charge(StateSettled, usage) {
 				// Do not release a reservation against a regressing usage snapshot.
-				m.finalUsage = false
+				m.uncertain = true
 				return
 			}
 		}

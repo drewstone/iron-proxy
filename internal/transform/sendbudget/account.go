@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -584,7 +585,10 @@ func (a *account) receipt() Receipt {
 		Fenced: a.fenced, FenceReason: a.reason, CrossingSend: a.crossing, InFlight: a.inFlight,
 		Quiescent: a.fenced && a.inFlight == 0, Sends: []SendReceipt{},
 	}
+	r.Terms.Models = maps.Clone(a.terms.Models)
 	if t := a.terms.Tokens; t != nil {
+		detached := *t
+		r.Terms.Tokens = &detached
 		if a.broken {
 			// A missing, contested or partially written ledger cannot
 			// certify a balance or prove another writer is quiescent.
@@ -596,7 +600,12 @@ func (a *account) receipt() Receipt {
 		r.ProvenMicros, r.UnknownMicros = a.proven, a.unknown
 	}
 	for _, s := range a.sortedSends() {
-		r.Sends = append(r.Sends, *s)
+		send := *s
+		if s.Usage != nil {
+			detached := *s.Usage
+			send.Usage = &detached
+		}
+		r.Sends = append(r.Sends, send)
 	}
 	return r
 }
