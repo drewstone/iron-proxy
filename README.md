@@ -655,6 +655,10 @@ the route, including the full prompt, any generated reasoning, all answers
 and any provider-added work. An output cap alone cannot establish it.
 Leave the grant closed if no such bound is known. The proxy rejects a
 missing or nonpositive bound and a limit that cannot fund one reservation.
+The issuer can set `request_digest` to a `sha256:` digest of its public
+request, including its plan and rates. The ledger fixes that value on open.
+A readable receipt returns it alongside the proxy's own effective terms.
+
 Every credential route must go through the same authorization. Separate
 sandboxes need separate shares of a common grant.
 
@@ -670,7 +674,10 @@ Only a proven unsent request releases its full reservation without usage.
 Interrupted sends, non-success responses, incomplete usage and incomplete
 streams retain at least the whole reservation. If observed usage exceeds
 the stated maximum, the receipt preserves it and `token_bound_exceeded`
-stops further admission. The issuer's assumed bound has already failed.
+stops further admission. The ledger records each increase above that
+maximum before forwarding the corresponding stream chunk. The reservation
+stays open until the stream ends. On interruption or restart the highest
+observed excess counts toward the unknown charge.
 Restart with `ledger_must_exist: true` and the identical rules and terms.
 The receipt separates `proven_tokens`, `unknown_tokens` and
 `reserved_tokens`. An unreadable ledger withholds these totals and

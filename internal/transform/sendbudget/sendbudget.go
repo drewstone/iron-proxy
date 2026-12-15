@@ -31,6 +31,7 @@ package sendbudget
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -51,6 +52,7 @@ func init() {
 }
 
 type budgetConfig struct {
+	RequestDigest     string                 `yaml:"request_digest"`
 	Tokens            *TokenTerms            `yaml:"tokens"`
 	Authorization     string                 `yaml:"authorization"`
 	Rules             []hostmatch.RuleConfig `yaml:"rules"`
@@ -107,6 +109,12 @@ func newFromConfig(c config, now func() time.Time) (*SendBudget, error) {
 		prefix := fmt.Sprintf("send_budget budgets[%d]", i)
 		if !validID(b.Authorization) {
 			return nil, fmt.Errorf("%s: authorization must be 1-128 characters of [A-Za-z0-9._:-]", prefix)
+		}
+		if b.RequestDigest != "" {
+			value, err := hex.DecodeString(strings.TrimPrefix(b.RequestDigest, "sha256:"))
+			if err != nil || len(value) != sha256.Size || b.RequestDigest != "sha256:"+hex.EncodeToString(value) {
+				return nil, fmt.Errorf("%s: request_digest must be a sha256 digest", prefix)
+			}
 		}
 		if seen[b.Authorization] {
 			return nil, fmt.Errorf("%s: authorization %q is listed twice", prefix, b.Authorization)
@@ -167,7 +175,11 @@ func newFromConfig(c config, now func() time.Time) (*SendBudget, error) {
 		if !strings.HasPrefix(b.Ledger, "/") {
 			return nil, fmt.Errorf("%s: ledger must be an absolute path", prefix)
 		}
-		terms := Terms{Tokens: b.Tokens, RouteHash: routeHash, LimitMicros: b.LimitMicros, UnknownSendMicros: b.UnknownSendMicros, MaxInFlight: b.MaxInFlight, Models: models}
+		terms := Terms{
+			RequestDigest: b.RequestDigest, Tokens: b.Tokens, RouteHash: routeHash,
+			LimitMicros: b.LimitMicros, UnknownSendMicros: b.UnknownSendMicros,
+			MaxInFlight: b.MaxInFlight, Models: models,
+		}
 		openings = append(openings, opening{b: b, rules: rules, hosts: hosts, terms: terms})
 	}
 	out := &SendBudget{}

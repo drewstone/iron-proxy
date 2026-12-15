@@ -30,6 +30,7 @@ transforms:
           ledger: "{{.Ledger}}"
           ledger_must_exist: {{.MustExist}}
           {{if .Tokens}}
+          request_digest: "{{.Digest}}"
           tokens: {limit: {{.Tokens.limit}}, max_per_send: {{.Tokens.bound}}}
           max_in_flight: 2
           {{else}}

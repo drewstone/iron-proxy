@@ -30,11 +30,19 @@ func TestSendBudget(t *testing.T) {
 	t.Setenv("IRON_SEND_BUDGET_ITEST_API_KEY", apiKey)
 
 	var received atomic.Int64
-	var streamError atomic.Bool
+	var streamError, holdStream atomic.Bool
+	const running = "data: " + `{"usage":{"prompt_tokens":1000,"completion_tokens":550,"total_tokens":1550}}` + "\n\n" +
+		"data: " + `{"usage":{"prompt_tokens":1000,"completion_tokens":600,"total_tokens":1600}}` + "\n\n"
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(io.Discard, r.Body) // the request content does not matter here
 		received.Add(1)
 		w.Header().Set("Content-Type", "text/event-stream")
+		if holdStream.Load() {
+			_, _ = io.WriteString(w, running)
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
 		if streamError.Load() {
 			// Keep the same HTTP 200 and valid terminal total as a full stream.
 			_, _ = fmt.Fprint(w, "data: {\"error\":{\"message\":\"interrupted\"}}\n\n")
@@ -50,10 +58,11 @@ func TestSendBudget(t *testing.T) {
 	dnsAddr := startTestDNSResolver(t)
 	ledger := filepath.Join(tmpDir, "send-budget", "itest-authorization.jsonl")
 
+	digest := "sha256:" + strings.Repeat("a", 64)
 	var tokens map[string]int64
 	start := func(mustExist bool) (*proxyInstance, string) {
 		cfg := renderConfig(t, tmpDir, "send_budget.yaml", map[string]any{
-			"TestDNSAddr": dnsAddr, "Ledger": ledger, "MustExist": mustExist, "Tokens": tokens,
+			"TestDNSAddr": dnsAddr, "Ledger": ledger, "MustExist": mustExist, "Tokens": tokens, "Digest": digest,
 		})
 		p := startProxy(t, binary, cfg, nil)
 		return p, p.AddrFor(t, "management server starting")
@@ -71,6 +80,9 @@ func TestSendBudget(t *testing.T) {
 		return resp.StatusCode, string(body)
 	}
 	type receipt struct {
+		Terms struct {
+			RequestDigest string `json:"request_digest"`
+		} `json:"terms"`
 		Authorization  string `json:"authorization"`
 		ProvenMicros   int64  `json:"proven_micros"`
 		UnknownMicros  int64  `json:"unknown_micros"`
@@ -189,7 +201,22 @@ func TestSendBudget(t *testing.T) {
 	p, mgmt = start(true)
 	status, _ = post(p)
 	require.Equal(t, http.StatusForbidden, status)
-	require.EqualValues(t, 1300, receipts(mgmt)[0].ProvenTokens)
+	continued := receipts(mgmt)[0]
+	require.EqualValues(t, 1300, continued.ProvenTokens)
+	require.Equal(t, digest, continued.Terms.RequestDigest)
+
+	// Identical limits, authorization and route cannot stand in for a
+	// different issuer request on restart.
+	stop()
+	digest = "sha256:" + strings.Repeat("b", 64)
+	p, mgmt = start(true)
+	status, _ = post(p)
+	require.Equal(t, http.StatusForbidden, status)
+	got = receipts(mgmt)
+	require.Len(t, got, 1)
+	require.Contains(t, got[0].FenceReason, "ledger belongs to other terms")
+	require.False(t, got[0].Quiescent)
+	require.Empty(t, got[0].Terms.RequestDigest)
 
 	// A route that contradicts its stated bound must preserve actual usage
 	// and stop immediately, even with enough room for another reservation.
@@ -234,6 +261,39 @@ func TestSendBudget(t *testing.T) {
 		}
 	}
 	streamError.Store(false)
+
+	// The downstream may close after seeing a running total. Even killing
+	// the proxy at that point cannot restore the lower reservation.
+	holdStream.Store(true)
+	for _, how := range []string{"disconnect", "crash"} {
+		stop()
+		ledger = filepath.Join(tmpDir, how+".jsonl")
+		tokens["limit"], tokens["bound"] = 5000, 1500
+		p, mgmt = start(false)
+		req, err := http.NewRequest(http.MethodPost, "http://"+p.HTTPAddr+"/api/coding/paas/v4/chat/completions", strings.NewReader("{}"))
+		require.NoError(t, err)
+		req.Host = modelHost
+		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
+		require.NoError(t, err)
+		observed, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(running))))
+		require.NoError(t, err)
+		require.Equal(t, running, string(observed))
+		live := receipts(mgmt)[0]
+		require.Equal(t, "token_bound_exceeded", live.FenceReason)
+		require.False(t, live.Quiescent)
+		if how == "crash" {
+			stop()
+			p, mgmt = start(true)
+		}
+		require.NoError(t, resp.Body.Close())
+		for deadline := time.Now().Add(5 * time.Second); !receipts(mgmt)[0].Quiescent; time.Sleep(10 * time.Millisecond) {
+			require.True(t, time.Now().Before(deadline), "waiting for a terminated stream to settle")
+		}
+		require.EqualValues(t, 1600, receipts(mgmt)[0].UnknownTokens)
+		status, _ = post(p)
+		require.Equal(t, http.StatusForbidden, status)
+	}
+	holdStream.Store(false)
 
 	// Two incomplete HTTP bodies keep both admissions alive. Kill the
 	// actual process and verify both liabilities survive in full.

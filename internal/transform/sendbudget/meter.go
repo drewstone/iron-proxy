@@ -252,6 +252,9 @@ func (m *meter) observeJSON(data []byte) {
 			usage.CachedInput = u.PromptTokensDetails.CachedTokens
 		}
 		if t := m.ex.account.terms.Tokens; t != nil {
+			if m.sse && t.charge(StateSettled, usage) > t.MaxPerSend {
+				m.ex.account.observeOverrun(m.ex.send, usage)
+			}
 			var total *int64
 			m.finalUsage = usage.valid() && json.Unmarshal(u.TotalTokens, &total) == nil && total != nil && *total == usage.Input+usage.Output
 			if m.usage != nil && t.charge(StateSettled, m.usage) > t.charge(StateSettled, usage) {
