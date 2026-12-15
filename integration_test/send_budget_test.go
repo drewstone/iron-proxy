@@ -305,6 +305,52 @@ func TestSendBudget(t *testing.T) {
 	}
 	holdStream.Store(false)
 
+	// The terminal split must agree with all earlier cumulative counters.
+	// Reopen each ledger to check the charge seen by the next process.
+	const small = `{"prompt_tokens":100,"completion_tokens":100,"total_tokens":200}`
+	const partial = `{"completion_tokens":600}`
+	const grown = `{"prompt_tokens":100,"completion_tokens":700,"total_tokens":800}`
+	tests := []struct {
+		name            string
+		first, last     string
+		proven, unknown int64
+	}{
+		{"partial_last", small, partial, 0, 1500},
+		{"partial_then_smaller", partial, small, 0, 1500},
+		{"partial_then_larger", partial, grown, 800, 0},
+		{"output_regressed", grown, `{"prompt_tokens":900,"completion_tokens":50,"total_tokens":950}`, 0, 1500},
+		{"input_regressed", `{"prompt_tokens":250}`, grown, 0, 1500},
+		{"fresh_regressed", small, `{"prompt_tokens":200,"prompt_tokens_details":{"cached_tokens":150},"completion_tokens":300,"total_tokens":500}`, 0, 1500},
+		{"partial_over_bound", `{"completion_tokens":1650}`, small, 0, 1650},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			stop()
+			ledger = filepath.Join(tmpDir, tc.name+".jsonl")
+			reply := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "text/event-stream")
+				for _, u := range []string{tc.first, tc.last} {
+					_, _ = fmt.Fprintf(w, "data: {\"usage\":%s}\n\n", u) // the client checks delivery
+					w.(http.Flusher).Flush()
+				}
+				_, _ = io.WriteString(w, "data: [DONE]\n\n") // the client checks the terminator
+			})
+			special.Store(&reply)
+			p, mgmt = start(false)
+			status, body := post(p)
+			require.Equal(t, http.StatusOK, status, body)
+			for _, part := range []string{tc.first, tc.last, "[DONE]"} {
+				require.Contains(t, body, part)
+			}
+			stop()
+			p, mgmt = start(true)
+			row := receipts(mgmt)[0]
+			require.Len(t, row.Sends, 1)
+			require.Equal(t, tc.proven, row.ProvenTokens)
+			require.Equal(t, tc.unknown, row.UnknownTokens)
+		})
+	}
+
 	// An unsuccessful response may still show usage. A partial report
 	// proves only a floor, never the missing half of the split.
 	cases := []struct {

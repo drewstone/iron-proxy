@@ -83,6 +83,10 @@ type meter struct {
 	finalUsage bool // the last complete chunk supplied a matching token total
 	opaque     bool // a line or body was too long to read; the send has settled
 	err        error
+
+	// Cumulative floors include partial reports. Never add counters
+	// from different chunks to invent a terminal split.
+	promptFloor, freshFloor, outputFloor int64
 }
 
 func newMeter(src io.Reader, closer io.Closer, ex *exchange, sse bool) *meter {
@@ -272,19 +276,31 @@ func (m *meter) observeJSON(data []byte) {
 		return
 	}
 	t := m.ex.account.terms.Tokens
-	if u.PromptTokens == nil || u.CompletionTokens == nil {
-		if t != nil {
-			// A single counter can disprove a maximum on its own. Do
-			// not invent the missing counter or infer it from a total.
-			if n := u.CompletionTokens; n != nil && *n <= maxTokens {
-				m.observeFloor(&record{ChargedTokens: *n, Reason: "output_floor"})
-			} else if n := u.PromptTokens; n != nil && *n <= maxTokens {
-				cache := u.cached()
-				if cache >= 0 && cache <= *n {
-					m.observeFloor(&record{ChargedTokens: *n - cache, Reason: "input_floor"})
-				}
-			}
+	if t != nil {
+		// Even when a total grows, a component may have regressed.
+		in, out, cache := u.PromptTokens, u.CompletionTokens, u.cached()
+		inputOK := in != nil && *in <= maxTokens && cache >= 0 && cache <= *in
+		outputOK := out != nil && *out >= 0 && *out <= maxTokens
+		if inputOK {
+			m.observeCounter(&m.promptFloor, *in)
+			m.observeCounter(&m.freshFloor, *in-cache)
 		}
+		if outputOK {
+			m.observeCounter(&m.outputFloor, *out)
+		}
+		if !inputOK || !outputOK {
+			if (in != nil && !inputOK) || (out != nil && !outputOK) {
+				m.uncertain = true
+			}
+			// One valid counter may exceed the maximum on its own.
+			if outputOK {
+				m.observeFloor(&record{ChargedTokens: *out, Reason: "output_floor"})
+			} else if inputOK {
+				m.observeFloor(&record{ChargedTokens: *in - cache, Reason: "input_floor"})
+			}
+			return
+		}
+	} else if u.PromptTokens == nil || u.CompletionTokens == nil {
 		return
 	}
 	usage := &Usage{Input: *u.PromptTokens, Output: *u.CompletionTokens, CachedInput: u.cached()}
@@ -292,7 +308,7 @@ func (m *meter) observeJSON(data []byte) {
 		n := t.charge(StateSettled, usage)
 		m.observeFloor(&record{ChargedTokens: n, Usage: usage})
 		var total *int64
-		m.finalUsage = usage.valid() && json.Unmarshal(u.TotalTokens, &total) == nil && total != nil && *total == usage.Input+usage.Output
+		m.finalUsage = json.Unmarshal(u.TotalTokens, &total) == nil && total != nil && *total == usage.Input+usage.Output
 		if t.charge(StateSettled, m.usage) > n {
 			// Do not release a reservation against a regressing usage snapshot.
 			m.uncertain = true
@@ -307,6 +323,14 @@ func (u *wireUsage) cached() int64 {
 		return 0
 	}
 	return u.PromptTokensDetails.CachedTokens
+}
+
+func (m *meter) observeCounter(floor *int64, n int64) {
+	if n < *floor {
+		m.uncertain = true
+		return
+	}
+	*floor = n
 }
 
 func (m *meter) observeFloor(r *record) {

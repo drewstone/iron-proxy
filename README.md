@@ -668,7 +668,10 @@ balance cannot fund another reservation the proxy fences the route with
 `token_limit`. A usable OpenAI-compatible terminal usage receipt charges
 `prompt_tokens - prompt_tokens_details.cached_tokens + completion_tokens`.
 A missing cache split credits no cache hits. The token total must agree and
-a stream must also end with `[DONE]`.
+a stream must also end with `[DONE]`. The proxy checks cumulative prompt,
+uncached input and completion counts separately. If any of them decreases,
+the send stays unknown even when the final sum is larger. A partial report
+can be followed by a consistent complete report.
 
 Only a proven unsent request releases its full reservation without usage.
 Interrupted sends, non-success responses, incomplete usage and incomplete
