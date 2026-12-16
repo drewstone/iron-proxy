@@ -137,6 +137,13 @@ func TestSocketEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	client := NewClient(socket, guard)
 	require.NotNil(t, client)
+	// The production client gives up on a 50 ms dial or a 1.5 s first byte and
+	// goes direct to the origin: right for an install, wrong for a test that
+	// counts what the cache served on a builder running other jobs.
+	client.transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "unix", socket)
+	}
+	client.transport.ResponseHeaderTimeout = 10 * time.Second
 	strict, err := dnsguard.New([]string{"8.8.8.8/32"})
 	require.NoError(t, err)
 	require.Nil(t, NewClient(socket, strict))
@@ -169,16 +176,22 @@ func TestSocketEndToEnd(t *testing.T) {
 	for range cap(h.disk) {
 		<-h.disk
 	}
+	// Name every outcome: a bare boolean hid whether a reader was refused,
+	// fell back to the origin or read a bad record.
 	var wg sync.WaitGroup
+	var mu sync.Mutex
+	outcomes := map[string]int{}
 	for range 32 {
 		wg.Go(func() {
-			if download() != payload {
-				leaked.Store(true)
-			}
+			got := download()
+			mu.Lock()
+			outcomes[got]++
+			mu.Unlock()
 		})
 	}
 	wg.Wait()
-	require.False(t, leaked.Load())
+	require.Equal(t, map[string]int{payload: 32}, outcomes)
+	require.False(t, leaked.Load(), "the origin saw a customer header or another URL")
 	require.Equal(t, int64(1), calls.Load())
 	credentialed := req.Clone(context.Background())
 	credentialed.Header.Set("Authorization", "Bearer do-not-share")
