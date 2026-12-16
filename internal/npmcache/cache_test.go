@@ -137,6 +137,13 @@ func TestSocketEndToEnd(t *testing.T) {
 	require.NoError(t, err)
 	client := NewClient(socket, guard)
 	require.NotNil(t, client)
+	// The production client gives up on a 50 ms dial or a 1.5 s first byte and
+	// goes direct to the origin: right for an install, wrong for a test that
+	// counts what the cache served on a builder running other jobs.
+	client.transport.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "unix", socket)
+	}
+	client.transport.ResponseHeaderTimeout = 10 * time.Second
 	strict, err := dnsguard.New([]string{"8.8.8.8/32"})
 	require.NoError(t, err)
 	require.Nil(t, NewClient(socket, strict))
