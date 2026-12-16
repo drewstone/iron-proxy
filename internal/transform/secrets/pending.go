@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -136,16 +137,30 @@ func (p *resolvedPending) carries(req *http.Request) bool {
 	return false
 }
 
+// pendingUnavailable answers a request whose credential is not installed. The
+// credential is missing, not the upstream, so the answer is 401 with a
+// machine-readable code (credential_pending) in the error shape OpenAI- and
+// Anthropic-compatible clients parse, never 503: a 503 reads as an outage to
+// clients and to dashboards. Retry-After stays, since the credential may
+// arrive (a warm box's key is installed when it is claimed).
 func pendingUnavailable(req *http.Request, name string) *transform.TransformResult {
-	body := fmt.Sprintf("egress credential %q is not installed yet; the request was not sent upstream\n", name)
+	body, _ := json.Marshal(map[string]any{"error": map[string]any{
+		"type":    "authentication_error",
+		"code":    "credential_pending",
+		"message": fmt.Sprintf("egress credential %q is not installed yet; the request was not sent upstream", name),
+	}})
 	return &transform.TransformResult{
 		Action: transform.ActionReject,
 		Response: &http.Response{
-			StatusCode: http.StatusServiceUnavailable,
-			Status:     "503 " + http.StatusText(http.StatusServiceUnavailable),
-			Header:     http.Header{"Content-Type": []string{"text/plain; charset=utf-8"}, "Retry-After": []string{"2"}},
-			Body:       io.NopCloser(strings.NewReader(body)),
-			Request:    req,
+			StatusCode: http.StatusUnauthorized,
+			Status:     "401 " + http.StatusText(http.StatusUnauthorized),
+			Header: http.Header{
+				"Content-Type":           []string{"application/json"},
+				"Retry-After":            []string{"2"},
+				"X-Egress-Reject-Reason": []string{"credential_pending"},
+			},
+			Body:    io.NopCloser(strings.NewReader(string(body) + "\n")),
+			Request: req,
 		},
 	}
 }
