@@ -38,6 +38,7 @@ import (
 // upstream without terminating TLS.
 type Proxy struct {
 	npmCache             *npmcache.Client
+	npmRegistry          *npmcache.Registry
 	httpServer           *http.Server
 	httpsServer          *http.Server
 	httpsAddr            string
@@ -77,6 +78,9 @@ const notReadyMessage = "proxy is not ready: awaiting control-plane config"
 // Options configures Proxy construction.
 type Options struct {
 	NPMCacheSocket string
+	// NPMRegistrySocket names an operator's npm registry cache (packuments and
+	// archives for public registry.npmjs.org reads). Empty disables it.
+	NPMRegistrySocket string
 	HTTPAddr       string
 	HTTPSAddr      string
 	TunnelAddr     string
@@ -126,6 +130,7 @@ func New(opts Options) *Proxy {
 	}
 	p := &Proxy{
 		npmCache:             npmcache.NewClient(opts.NPMCacheSocket, guard),
+		npmRegistry:          npmcache.NewRegistry(opts.NPMRegistrySocket, guard),
 		ready:                opts.Ready,
 		httpsAddr:            opts.HTTPSAddr,
 		tlsMode:              opts.TLSMode,

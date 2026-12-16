@@ -54,7 +54,7 @@ func (p *Proxy) RoundTrip(req *http.Request) (*http.Response, error) {
 		return nil, err
 	}
 	if p.pipeline.Load().PrivateIPPermission(req) == nil {
-		if p.npmCache != nil {
+		if p.npmCache != nil || p.npmRegistry != nil {
 			// Never route around an operator-selected upstream proxy.
 			direct := p.transport.Proxy == nil
 			if !direct {
@@ -62,6 +62,9 @@ func (p *Proxy) RoundTrip(req *http.Request) (*http.Response, error) {
 				direct = err == nil && upstream == nil
 			}
 			if direct {
+				if resp := p.npmRegistry.Lookup(req); resp != nil {
+					return resp, nil
+				}
 				if resp := p.npmCache.Lookup(req); resp != nil {
 					return resp, nil
 				}
