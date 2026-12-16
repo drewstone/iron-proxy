@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -96,10 +97,17 @@ func TestPending_TimeoutFailsClosedWithoutSendingThePlaceholder(t *testing.T) {
 	require.NoError(t, err)
 	require.GreaterOrEqual(t, time.Since(start), 50*time.Millisecond)
 	require.Equal(t, transform.ActionReject, res.Action)
-	require.Equal(t, http.StatusServiceUnavailable, res.Response.StatusCode)
+	require.Equal(t, http.StatusUnauthorized, res.Response.StatusCode)
+	require.Equal(t, "credential_pending", res.Response.Header.Get("X-Egress-Reject-Reason"))
 	body, _ := io.ReadAll(res.Response.Body)
-	require.Contains(t, string(body), "OPENCODE_MODEL_API_KEY")
-	require.Contains(t, string(body), "not sent upstream")
+	var answer struct {
+		Error struct{ Type, Code, Message string } `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(body, &answer))
+	require.Equal(t, "credential_pending", answer.Error.Code)
+	require.Equal(t, "authentication_error", answer.Error.Type)
+	require.Contains(t, answer.Error.Message, "OPENCODE_MODEL_API_KEY")
+	require.Contains(t, answer.Error.Message, "not sent upstream")
 }
 
 func TestPending_RequestsThatDoNotCarryThePlaceholderAreNotHeld(t *testing.T) {
