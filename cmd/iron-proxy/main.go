@@ -270,6 +270,7 @@ func main() {
 	// Initialize proxy.
 	p := proxy.New(proxy.Options{
 		NPMCacheSocket:                os.Getenv("IRON_PROXY_NPM_CACHE_SOCKET"),
+		NPMRegistrySocket:             os.Getenv("IRON_PROXY_NPM_REGISTRY_SOCKET"),
 		HTTPAddr:                      cfg.Proxy.HTTPListen,
 		HTTPSAddr:                     cfg.Proxy.HTTPSListen,
 		TunnelAddr:                    cfg.Proxy.TunnelListen,

@@ -973,6 +973,29 @@ Each writer admits up to 64 requests and runs up to 20 file transfers at
 once. This leaves room for Go runtime threads under a 64-task process
 limit. Requests above the admission limit use the ordinary proxy path.
 
+### Optional npm registry cache
+
+`IRON_PROXY_NPM_REGISTRY_SOCKET=/run/tangle-npm-registry/registry.sock` hands
+anonymous public reads of registry.npmjs.org, packuments and release
+archives, to an operator's registry cache listening on that Unix socket (an
+nginx `proxy_cache` in front of npmjs, for example). Mount only the socket's
+directory, read-only. The cache must answer with npmjs's own bytes: npm
+verifies every archive against the integrity in its metadata, so a cache
+cannot change what installs.
+
+A read qualifies only as an HTTPS GET of a package name (`/zod`,
+`/@scope%2fname`) or a canonical archive path, with no query, and with no
+header outside the ones npm, pnpm and Yarn send on public reads (`Accept`,
+`Accept-Encoding`, `If-None-Match`, `If-Modified-Since`, `User-Agent`,
+`Connection`, `Npm-Auth-Type`, `Npm-Command`, `Npm-Session`, `Npm-Scope`,
+`Npm-In-Ci` and the `Pacote-*` headers). A request carrying `Authorization`,
+`Cookie`, `Npm-Otp` or any other header goes to npmjs directly, as does
+anything when an upstream proxy is set. The cache receives only `Accept`,
+`Accept-Encoding` and the two conditional headers; the client receives only
+the cache's status, body and caching headers. A cache that answers anything
+but 200, or 304 to a conditional request, within 10 s sends the request to
+npmjs. The registry cache is asked before the archive cache.
+
 ## Routing traffic to the proxy
 
 There are three approaches, with increasing enforcement.

@@ -38,6 +38,7 @@ import (
 // upstream without terminating TLS.
 type Proxy struct {
 	npmCache             *npmcache.Client
+	npmRegistry          *npmcache.Registry
 	httpServer           *http.Server
 	httpsServer          *http.Server
 	httpsAddr            string
@@ -111,6 +112,9 @@ type Options struct {
 	// RefusalTarpitAfter is how many identical refused CONNECTs inside 10 s
 	// are answered at once before the tarpit holds the next. Zero means 10.
 	RefusalTarpitAfter int
+	// NPMRegistrySocket names an operator's npm registry cache (packuments and
+	// archives for public registry.npmjs.org reads). Empty disables it.
+	NPMRegistrySocket string
 }
 
 // New creates a new Proxy. In TLSModeMITM, certCache must be non-nil. In
@@ -126,6 +130,7 @@ func New(opts Options) *Proxy {
 	}
 	p := &Proxy{
 		npmCache:             npmcache.NewClient(opts.NPMCacheSocket, guard),
+		npmRegistry:          npmcache.NewRegistry(opts.NPMRegistrySocket, guard),
 		ready:                opts.Ready,
 		httpsAddr:            opts.HTTPSAddr,
 		tlsMode:              opts.TLSMode,
