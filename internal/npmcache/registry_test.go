@@ -91,7 +91,7 @@ func cacheServer(t *testing.T, handler http.HandlerFunc) string {
 	require.NoError(t, err)
 	server := &http.Server{Handler: handler}
 	go func() { _ = server.Serve(listener) }() // Serve returns ErrServerClosed at cleanup
-	t.Cleanup(func() { _ = server.Close() })    // closing a test server cannot fail usefully
+	t.Cleanup(func() { _ = server.Close() })   // closing a test server cannot fail usefully
 	return socket
 }
 

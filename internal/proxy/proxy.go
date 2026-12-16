@@ -78,9 +78,6 @@ const notReadyMessage = "proxy is not ready: awaiting control-plane config"
 // Options configures Proxy construction.
 type Options struct {
 	NPMCacheSocket string
-	// NPMRegistrySocket names an operator's npm registry cache (packuments and
-	// archives for public registry.npmjs.org reads). Empty disables it.
-	NPMRegistrySocket string
 	HTTPAddr       string
 	HTTPSAddr      string
 	TunnelAddr     string
@@ -115,6 +112,9 @@ type Options struct {
 	// RefusalTarpitAfter is how many identical refused CONNECTs inside 10 s
 	// are answered at once before the tarpit holds the next. Zero means 10.
 	RefusalTarpitAfter int
+	// NPMRegistrySocket names an operator's npm registry cache (packuments and
+	// archives for public registry.npmjs.org reads). Empty disables it.
+	NPMRegistrySocket string
 }
 
 // New creates a new Proxy. In TLSModeMITM, certCache must be non-nil. In
