@@ -4,9 +4,11 @@ package npmcache
 
 import (
 	"context"
+	"encoding/hex"
 	"net"
 	"net/http"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -73,15 +75,43 @@ func cacheKeepsPolicy(guard *dnsguard.Guard, local []netip.Addr) bool {
 	return err == nil && policy.Covers(guard.WithoutAddresses(local))
 }
 
-// hostAddresses lists the interface addresses of the proxy's network
-// namespace. On failure it lists none, which keeps the cache off for a proxy
-// that denies one of its own addresses.
+// hostAddresses lists the addresses the proxy's network namespace answers
+// for: its interface addresses and its IPv6 anycast addresses. A source that
+// cannot be read adds none, which keeps the cache off for a proxy that denies
+// one of its own addresses.
 func hostAddresses() []netip.Addr {
-	addrs, err := net.InterfaceAddrs()
-	if err != nil {
-		return nil
+	var out []netip.Addr
+	if addrs, err := net.InterfaceAddrs(); err == nil {
+		out = interfaceAddresses(addrs)
 	}
-	return interfaceAddresses(addrs)
+	// A host that forwards IPv6 answers for each of its /64s' subnet-router
+	// anycast address (prefix::). The host-self deny list holds it as a /128
+	// (from the kernel's local table) and no interface lists it: every Tangle
+	// OVH host denies one. A failed read adds none.
+	if text, err := os.ReadFile("/proc/net/anycast6"); err == nil {
+		out = append(out, anycastAddresses(string(text))...)
+	}
+	return out
+}
+
+// anycastAddresses parses /proc/net/anycast6, one "ifindex ifname address
+// users" line per address, the address as 32 hex digits.
+func anycastAddresses(text string) []netip.Addr {
+	var out []netip.Addr
+	for _, line := range strings.Split(text, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 || len(fields[2]) != 32 {
+			continue
+		}
+		raw, err := hex.DecodeString(fields[2])
+		if err != nil {
+			continue
+		}
+		if ip, ok := netip.AddrFromSlice(raw); ok {
+			out = append(out, ip)
+		}
+	}
+	return out
 }
 
 func interfaceAddresses(addrs []net.Addr) []netip.Addr {
