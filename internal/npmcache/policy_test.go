@@ -3,6 +3,7 @@ package npmcache
 import (
 	"net"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/ironsh/iron-proxy/internal/dnsguard"
@@ -39,6 +40,28 @@ func TestCacheGateLeavesOutOnlyTheHostsOwnAddresses(t *testing.T) {
 		require.True(t, dnsguard.IsDenyError(err), address)
 	}
 	require.NoError(t, proxy.DialControl("tcp", "104.16.1.34:443", nil))
+}
+
+// us1-ovh-05's proxy denies 147.135.64.101/32 (its interface) and
+// 2604:2dc0:100:1165::/128, the /64's subnet-router anycast, which no
+// interface lists. Interface addresses alone left the cache off there.
+func TestCacheGateTakesTheHostsAnycastAddresses(t *testing.T) {
+	text := "2    eno1            26042dc0010011650000000000000000     1\n" +
+		"3    br0             fe800000000000000000000000000000     2\n" +
+		"too short\n" +
+		"4    eno2            zz" + strings.Repeat("0", 30) + "     1\n"
+	anycast := anycastAddresses(text)
+	require.Equal(t, []netip.Addr{
+		netip.MustParseAddr("2604:2dc0:100:1165::"),
+		netip.MustParseAddr("fe80::"),
+	}, anycast)
+
+	guard, err := dnsguard.New(append(append([]string(nil), tangleDenyList...), "147.135.64.101/32", "2604:2dc0:100:1165::/128"))
+	require.NoError(t, err)
+	interfaces := []netip.Addr{netip.MustParseAddr("147.135.64.101")}
+	require.False(t, cacheKeepsPolicy(guard, interfaces), "interface addresses alone miss the anycast deny")
+	require.True(t, cacheKeepsPolicy(guard, append(interfaces, anycast...)))
+	require.True(t, dnsguard.IsDenyError(guard.DialControl("tcp", "[2604:2dc0:100:1165::]:3001", nil)))
 }
 
 func TestInterfaceAddressesUnmapsAndSkipsOtherKinds(t *testing.T) {
