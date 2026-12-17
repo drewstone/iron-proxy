@@ -63,14 +63,10 @@ func registryPath(r *http.Request) string {
 	return path
 }
 
-// NewRegistry returns nil unless path is absolute and the proxy's own dial
-// policy refuses every private range, as for the archive client.
+// NewRegistry returns nil unless path is absolute and the cache refuses every
+// address the proxy refuses (cacheKeepsPolicy), as for the archive client.
 func NewRegistry(path string, guard *dnsguard.Guard) *Registry {
-	if !filepath.IsAbs(path) {
-		return nil
-	}
-	policy, err := publicGuard()
-	if err != nil || !policy.Covers(guard) {
+	if !filepath.IsAbs(path) || !cacheKeepsPolicy(guard, hostAddresses()) {
 		return nil
 	}
 	dialer := net.Dialer{Timeout: 50 * time.Millisecond}
