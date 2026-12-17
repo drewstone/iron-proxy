@@ -69,11 +69,17 @@ type Guard struct {
 
 // Covers reports whether this guard rejects every prefix denied by other.
 // An optional shared upstream must never weaken the client's address policy.
+// A prefix of IPv4-mapped IPv6 addresses denies nothing, because match unmaps
+// every address before testing it, so it needs no cover; the IPv4 prefixes
+// are what deny ::ffff:127.0.0.1.
 func (g *Guard) Covers(other *Guard) bool {
 	if other == nil {
 		return true
 	}
 	for _, denied := range other.prefixes {
+		if denied.Addr().Is4In6() && denied.Bits() >= 96 {
+			continue
+		}
 		covered := false
 		for _, own := range g.prefixes {
 			if own.Bits() <= denied.Bits() && own.Contains(denied.Addr()) {
@@ -86,6 +92,32 @@ func (g *Guard) Covers(other *Guard) bool {
 		}
 	}
 	return true
+}
+
+// WithoutAddresses returns a copy of the guard without the single-address
+// prefixes (/32, /128) that equal one of addrs. Every wider prefix stays, even
+// one that contains an address in addrs. The receiver is unchanged.
+func (g *Guard) WithoutAddresses(addrs []netip.Addr) *Guard {
+	if g == nil {
+		return nil
+	}
+	kept := make([]netip.Prefix, 0, len(g.prefixes))
+	for _, p := range g.prefixes {
+		if !p.IsSingleIP() || !containsAddr(addrs, p.Addr()) {
+			kept = append(kept, p)
+		}
+	}
+	return &Guard{prefixes: kept}
+}
+
+func containsAddr(addrs []netip.Addr, want netip.Addr) bool {
+	want = want.WithZone("").Unmap()
+	for _, a := range addrs {
+		if a.WithZone("").Unmap() == want {
+			return true
+		}
+	}
+	return false
 }
 
 // New compiles a Guard from CIDR strings. CIDR notation is required: bare IPs

@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"net/netip"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -60,15 +61,48 @@ func publicGuard() (*dnsguard.Guard, error) {
 	})
 }
 
+// cacheKeepsPolicy reports whether the cache's fixed policy refuses every
+// address the proxy refuses, apart from single-address denies of the proxy
+// host's own addresses. A proxy on the host's network stack denies those so a
+// client cannot reach the host's listeners through it. A client cannot steer
+// the cache there: it chooses only a path under https://registry.npmjs.org
+// (eligible, registryPath), the client dials only the operator's socket, and
+// the cache service resolves that fixed origin itself.
+func cacheKeepsPolicy(guard *dnsguard.Guard, local []netip.Addr) bool {
+	policy, err := publicGuard()
+	return err == nil && policy.Covers(guard.WithoutAddresses(local))
+}
+
+// hostAddresses lists the interface addresses of the proxy's network
+// namespace. On failure it lists none, which keeps the cache off for a proxy
+// that denies one of its own addresses.
+func hostAddresses() []netip.Addr {
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return nil
+	}
+	return interfaceAddresses(addrs)
+}
+
+func interfaceAddresses(addrs []net.Addr) []netip.Addr {
+	out := make([]netip.Addr, 0, len(addrs))
+	for _, a := range addrs {
+		n, ok := a.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		if ip, ok := netip.AddrFromSlice(n.IP); ok {
+			out = append(out, ip.Unmap())
+		}
+	}
+	return out
+}
+
 // Client only connects to an operator-supplied local socket.
 type Client struct{ transport *http.Transport }
 
 func NewClient(path string, guard *dnsguard.Guard) *Client {
-	if !filepath.IsAbs(path) {
-		return nil
-	}
-	policy, err := publicGuard()
-	if err != nil || !policy.Covers(guard) {
+	if !filepath.IsAbs(path) || !cacheKeepsPolicy(guard, hostAddresses()) {
 		return nil
 	}
 	dialer := net.Dialer{Timeout: 50 * time.Millisecond}

@@ -138,6 +138,40 @@ func TestIsDenied_4in6Mapped(t *testing.T) {
 	require.True(t, g.IsDenied(mapped))
 }
 
+func TestCovers_MappedPrefixDeniesNothing(t *testing.T) {
+	floor, err := New([]string{"127.0.0.0/8", "::1/128"})
+	require.NoError(t, err)
+	client, err := New([]string{"127.0.0.0/8", "::ffff:0:0/96"})
+	require.NoError(t, err)
+	require.True(t, floor.Covers(client))
+	// match unmaps first: the IPv4 entry denies the mapped loopback and the
+	// mapped prefix denies nothing on its own.
+	require.True(t, client.IsDenied(netip.MustParseAddr("::ffff:127.0.0.1")))
+	require.False(t, client.IsDenied(netip.MustParseAddr("::ffff:8.8.8.8")))
+	// A v6 prefix wider than the mapped range still needs cover.
+	wide, err := New([]string{"::/80"})
+	require.NoError(t, err)
+	require.False(t, floor.Covers(wide))
+}
+
+func TestWithoutAddresses_DropsOnlyExactSingleAddresses(t *testing.T) {
+	g, err := New([]string{"203.0.113.7/32", "203.0.113.0/24", "2001:db8::7/128", "127.0.0.0/8"})
+	require.NoError(t, err)
+	out := g.WithoutAddresses([]netip.Addr{
+		netip.MustParseAddr("203.0.113.7"),
+		netip.MustParseAddr("2001:db8::7"),
+		netip.MustParseAddr("127.0.0.1"),
+	})
+	require.Equal(t, []netip.Prefix{
+		netip.MustParsePrefix("203.0.113.0/24"),
+		netip.MustParsePrefix("127.0.0.0/8"),
+	}, out.prefixes)
+	require.Len(t, g.prefixes, 4, "the receiver keeps every prefix")
+	require.True(t, g.IsDenied(netip.MustParseAddr("203.0.113.7")))
+	var none *Guard
+	require.Nil(t, none.WithoutAddresses(nil))
+}
+
 func TestDialControl_DenyAndAllow(t *testing.T) {
 	g, err := New([]string{"127.0.0.0/8", "169.254.169.254/32"})
 	require.NoError(t, err)
