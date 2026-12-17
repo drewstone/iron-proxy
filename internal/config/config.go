@@ -112,6 +112,11 @@ type Proxy struct {
 	// at connect time against the resolved address. When unset, a secure
 	// default (IMDS + loopback) is applied; set to an empty list to disable.
 	UpstreamDenyCIDRs CIDRList `yaml:"upstream_deny_cidrs"`
+	// UpstreamDenyDoors re-admit a denied address for one exact host name on
+	// the listed ports only (deny_doors.go). IRON_PROXY_UPSTREAM_DENY_DOORS
+	// sets them from the environment, which an older build ignores where it
+	// would refuse an unknown config field.
+	UpstreamDenyDoors []DenyDoor `yaml:"upstream_deny_doors"`
 	// UpstreamProxy routes iron-proxy's own outbound connections through an
 	// upstream SOCKS5/HTTP CONNECT proxy. The standard HTTP_PROXY/HTTPS_PROXY/
 	// NO_PROXY environment variables override these fields when set.
@@ -315,6 +320,9 @@ func Validate(cfg *Config) error {
 
 	if err := dnsguard.ValidateCIDRs(cfg.Proxy.UpstreamDenyCIDRs.Values); err != nil {
 		return fmt.Errorf("proxy.upstream_deny_cidrs: %w", err)
+	}
+	if _, err := CompileDenyDoors(cfg.Proxy.UpstreamDenyDoors); err != nil {
+		return fmt.Errorf("proxy.upstream_deny_doors: %w", err)
 	}
 
 	if cfg.Management.Listen != "" {

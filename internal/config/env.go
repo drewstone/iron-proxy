@@ -117,6 +117,14 @@ func applyEnvOverrides(cfg *Config) error {
 		cfg.Proxy.UpstreamDenyCIDRs.Set = true
 	}
 
+	if v := os.Getenv("IRON_PROXY_UPSTREAM_DENY_DOORS"); v != "" {
+		doors, err := parseDenyDoorsEnv(v)
+		if err != nil {
+			return fmt.Errorf("IRON_PROXY_UPSTREAM_DENY_DOORS: %w", err)
+		}
+		cfg.Proxy.UpstreamDenyDoors = doors
+	}
+
 	if v := os.Getenv("IRON_CONTROL_PLANE_POLL_INTERVAL"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil {
