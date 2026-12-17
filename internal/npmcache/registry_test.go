@@ -48,6 +48,22 @@ func TestRegistryAnonymousPublicReads(t *testing.T) {
 		{"archive", registry + archive, nil, archive},
 		{"default port", registry + ":443/zod", nil, "/zod"},
 		{"revalidation from npm's own cache", registry + "/zod", func(r *http.Request) { r.Header.Set("If-None-Match", `W/"abc"`) }, "/zod"},
+		// Each client's own header set, read from a registry stand-in in a sandbox (17 Dec 2026).
+		{"pnpm", registry + "/zod", clientHeaders(map[string]string{
+			"User-Agent": "pnpm/11.27.0 npm/? node/v22.24.0 linux x64", "Accept": "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*",
+			"Accept-Language": "*", "Accept-Encoding": "gzip, deflate", "Connection": "keep-alive",
+		}), "/zod"},
+		{"pnpm archive", registry + archive, clientHeaders(map[string]string{
+			"User-Agent": "pnpm/11.27.0 npm/? node/v22.24.0 linux x64", "Accept": "*/*",
+			"Accept-Language": "*", "Accept-Encoding": "gzip, deflate", "Connection": "keep-alive",
+		}), archive},
+		{"Corepack, through Node's fetch", registry + "/pnpm", clientHeaders(map[string]string{
+			"User-Agent": "node", "Accept": "*/*", "Accept-Language": "*", "Sec-Fetch-Mode": "cors",
+			"Accept-Encoding": "gzip, deflate", "Connection": "keep-alive",
+		}), "/pnpm"},
+		{"Bun", registry + "/zod", clientHeaders(map[string]string{
+			"User-Agent": "Bun/1.3.13", "Accept": "application/vnd.npm.install-v1+json", "Accept-Encoding": "gzip, deflate, br, zstd", "Connection": "keep-alive",
+		}), "/zod"},
 		{"token", registry + "/zod", func(r *http.Request) { r.Header.Set("Authorization", "Bearer npm_x") }, ""},
 		{"basic auth", registry + "/zod", func(r *http.Request) { r.Header.Set("Authorization", "Basic eDp5") }, ""},
 		{"one-time password", registry + "/zod", func(r *http.Request) { r.Header.Set("Npm-Otp", "123456") }, ""},
@@ -77,6 +93,16 @@ func TestRegistryAnonymousPublicReads(t *testing.T) {
 			}
 			require.Equal(t, tc.path, registryPath(r))
 		})
+	}
+}
+
+// clientHeaders replaces a read's headers with one client's own set.
+func clientHeaders(headers map[string]string) func(*http.Request) {
+	return func(r *http.Request) {
+		r.Header = http.Header{}
+		for name, value := range headers {
+			r.Header.Set(name, value)
+		}
 	}
 }
 

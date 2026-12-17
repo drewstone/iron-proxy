@@ -989,10 +989,11 @@ cannot change what installs.
 
 A read qualifies only as an HTTPS GET of a package name (`/zod`,
 `/@scope%2fname`) or a canonical archive path, with no query, and with no
-header outside the ones npm, pnpm and Yarn send on public reads (`Accept`,
-`Accept-Encoding`, `If-None-Match`, `If-Modified-Since`, `User-Agent`,
-`Connection`, `Npm-Auth-Type`, `Npm-Command`, `Npm-Session`, `Npm-Scope`,
-`Npm-In-Ci` and the `Pacote-*` headers). A request carrying `Authorization`,
+header outside the ones npm, pnpm, Yarn, Bun and Corepack send on public reads
+(`Accept`, `Accept-Encoding`, `Accept-Language`, `If-None-Match`,
+`If-Modified-Since`, `User-Agent`, `Connection`, `Npm-Auth-Type`,
+`Npm-Command`, `Npm-Session`, `Npm-Scope`, `Npm-In-Ci`, the `Pacote-*` headers
+and Node fetch's `Sec-Fetch-Mode`). A request carrying `Authorization`,
 `Cookie`, `Npm-Otp` or any other header goes to npmjs directly, as does
 anything when an upstream proxy is set. The cache receives only `Accept`,
 `Accept-Encoding` and the two conditional headers; the client receives only
