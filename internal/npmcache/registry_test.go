@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/ironsh/iron-proxy/internal/dnsguard"
 	"github.com/stretchr/testify/require"
@@ -187,33 +188,96 @@ func TestRegistryAnswersWithTheCachesBytesAndOnlyPublicHeaders(t *testing.T) {
 	}
 }
 
-// A read that asks for fresh metadata reaches the cache with that ask, so the
-// cache fetches npmjs's current document and stores it for every box.
-func TestRegistryCarriesAFreshReadToTheCache(t *testing.T) {
+// freshAsks reads one document through client per header set and returns the
+// Cache-Control and Pragma each read reached the cache with.
+func freshAsks(t *testing.T, sets []map[string]string) [][2]string {
+	t.Helper()
 	var mu sync.Mutex
-	var seen []*http.Request
+	var seen [][2]string
 	socket := cacheServer(t, func(w http.ResponseWriter, r *http.Request) {
 		mu.Lock()
-		seen = append(seen, r.Clone(r.Context()))
+		seen = append(seen, [2]string{r.Header.Get("Cache-Control"), r.Header.Get("Pragma")})
 		mu.Unlock()
 		_, _ = io.WriteString(w, `{"name":"zod"}`) // the client reads the body below
 	})
 	client := newRegistry(t, socket)
+	for _, set := range sets {
+		req := npmRead(t, registry+"/zod")
+		for name, value := range set {
+			req.Header.Set(name, value)
+		}
+		resp := client.Lookup(req)
+		require.NotNil(t, resp)
+		_, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.NoError(t, resp.Body.Close())
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return seen
+}
 
-	req := npmRead(t, registry+"/zod")
-	req.Header.Set("Cache-Control", "no-cache")
-	req.Header.Set("Pragma", "no-cache")
-	resp := client.Lookup(req)
-	require.NotNil(t, resp)
-	_, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	require.NoError(t, resp.Body.Close())
+// A read that asks for fresh metadata reaches the cache as Cache-Control:
+// no-cache and nothing else; any other read with neither header. No value a
+// tenant chose reaches the shared cache or npmjs (lead review of #26).
+func TestRegistryCarriesAFreshReadToTheCacheAsNoCacheOnly(t *testing.T) {
+	seen := freshAsks(t, []map[string]string{
+		{"Cache-Control": "no-cache", "Pragma": "no-cache"},
+		{"Cache-Control": "max-age=0, must-revalidate, x-tenant-chose-this"},
+		{"Pragma": "No-Cache"},
+		{"Cache-Control": "max-age=300", "Pragma": "x-tenant-chose-this"},
+		{"Cache-Control": "max-age=05"},
+		{},
+	})
+	require.Equal(t, [][2]string{
+		{"no-cache", ""}, {"no-cache", ""}, {"no-cache", ""},
+		{"", ""}, {"", ""}, {"", ""},
+	}, seen)
+}
+
+// A box gets 40 fresh reads at once and 4 a second after; past that a fresh
+// read reaches the cache as a plain read, never refused.
+func TestRegistryBudgetsABoxsFreshReads(t *testing.T) {
+	var mu sync.Mutex
+	var asked []string
+	socket := cacheServer(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		asked = append(asked, r.Header.Get("Cache-Control"))
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"name":"zod"}`)
+	})
+	client := newRegistry(t, socket)
+	now := time.Unix(1_800_000_000, 0)
+	client.fresh.at, client.fresh.now = now, func() time.Time { return now }
+	read := func() {
+		req := npmRead(t, registry+"/zod")
+		req.Header.Set("Cache-Control", "no-cache")
+		resp := client.Lookup(req)
+		require.NotNil(t, resp)
+		_, _ = io.ReadAll(resp.Body)
+		require.NoError(t, resp.Body.Close())
+	}
+	for range freshBurst + 2 {
+		read()
+	}
+	now = now.Add(time.Second)
+	for range freshRate + 1 {
+		read()
+	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	require.Len(t, seen, 1)
-	require.Equal(t, "no-cache", seen[0].Header.Get("Cache-Control"))
-	require.Equal(t, "no-cache", seen[0].Header.Get("Pragma"))
+	fresh := func(from, to int) (n int) {
+		for _, cc := range asked[from:to] {
+			if cc == "no-cache" {
+				n++
+			}
+		}
+		return n
+	}
+	require.Len(t, asked, freshBurst+2+freshRate+1)
+	require.Equal(t, freshBurst, fresh(0, freshBurst+2))
+	require.Equal(t, freshRate, fresh(freshBurst+2, len(asked)))
 }
 
 func TestRegistryFallsBackToNpmjs(t *testing.T) {
