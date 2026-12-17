@@ -48,6 +48,8 @@ func TestRegistryAnonymousPublicReads(t *testing.T) {
 		{"archive", registry + archive, nil, archive},
 		{"default port", registry + ":443/zod", nil, "/zod"},
 		{"revalidation from npm's own cache", registry + "/zod", func(r *http.Request) { r.Header.Set("If-None-Match", `W/"abc"`) }, "/zod"},
+		{"asking for fresh metadata", registry + "/zod", func(r *http.Request) { r.Header.Set("Cache-Control", "no-cache") }, "/zod"},
+		{"asking for fresh metadata the HTTP/1.0 way", registry + "/zod", func(r *http.Request) { r.Header.Set("Pragma", "no-cache") }, "/zod"},
 		// Each client's own header set, read from a registry stand-in in a sandbox (17 Dec 2026).
 		{"pnpm", registry + "/zod", clientHeaders(map[string]string{
 			"User-Agent": "pnpm/11.27.0 npm/? node/v22.24.0 linux x64", "Accept": "application/vnd.npm.install-v1+json; q=1.0, application/json; q=0.8, */*",
@@ -183,6 +185,35 @@ func TestRegistryAnswersWithTheCachesBytesAndOnlyPublicHeaders(t *testing.T) {
 	for _, name := range []string{"Npm-Session", "Npm-Command", "Npm-Auth-Type", "Pacote-Pkg-Id"} {
 		require.Empty(t, got.Header.Get(name), name)
 	}
+}
+
+// A read that asks for fresh metadata reaches the cache with that ask, so the
+// cache fetches npmjs's current document and stores it for every box.
+func TestRegistryCarriesAFreshReadToTheCache(t *testing.T) {
+	var mu sync.Mutex
+	var seen []*http.Request
+	socket := cacheServer(t, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		seen = append(seen, r.Clone(r.Context()))
+		mu.Unlock()
+		_, _ = io.WriteString(w, `{"name":"zod"}`) // the client reads the body below
+	})
+	client := newRegistry(t, socket)
+
+	req := npmRead(t, registry+"/zod")
+	req.Header.Set("Cache-Control", "no-cache")
+	req.Header.Set("Pragma", "no-cache")
+	resp := client.Lookup(req)
+	require.NotNil(t, resp)
+	_, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, seen, 1)
+	require.Equal(t, "no-cache", seen[0].Header.Get("Cache-Control"))
+	require.Equal(t, "no-cache", seen[0].Header.Get("Pragma"))
 }
 
 func TestRegistryFallsBackToNpmjs(t *testing.T) {
