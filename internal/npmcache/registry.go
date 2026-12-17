@@ -15,7 +15,8 @@ import (
 // on a local socket: packuments and release archives from registry.npmjs.org.
 // The cache answers with npmjs's own bytes, so npm's integrity check still
 // guards every archive. A request that carries credentials, or any header
-// npm, pnpm or Yarn do not send for a public read, goes to npmjs directly, and
+// npm, pnpm, Yarn, Bun or Corepack do not send for a public read, goes to
+// npmjs directly, and
 // so does a request the cache does not answer with 200 (or 304 to a
 // conditional request) before the header timeout.
 type Registry struct{ transport *http.Transport }
@@ -31,12 +32,15 @@ var (
 	// Only these reach the cache: they choose the document and its encoding.
 	registryForwarded = []string{"Accept", "Accept-Encoding", "If-None-Match", "If-Modified-Since"}
 	// Sent by package managers on public reads and dropped before the cache.
-	// Authorization, Cookie and Npm-Otp are absent on purpose.
+	// Authorization, Cookie and Npm-Otp are absent on purpose. pnpm sends
+	// Accept-Language on every read, and Node's fetch (Corepack fetching a
+	// package manager) adds Sec-Fetch-Mode; npmjs's answer depends on neither.
 	registryTolerated = map[string]bool{
 		"Accept": true, "Accept-Encoding": true, "If-None-Match": true, "If-Modified-Since": true,
 		"User-Agent": true, "Connection": true, "Npm-Auth-Type": true, "Npm-Command": true,
 		"Npm-Session": true, "Npm-Scope": true, "Npm-In-Ci": true, "Pacote-Version": true,
 		"Pacote-Req-Type": true, "Pacote-Pkg-Id": true, "Pacote-Integrity": true,
+		"Accept-Language": true, "Sec-Fetch-Mode": true,
 	}
 	// The cache's answer reaches the client with these headers only.
 	registryReturned = []string{"Cache-Control", "Content-Encoding", "Content-Length", "Content-Type", "Date", "Age", "ETag", "Last-Modified", "Vary"}
