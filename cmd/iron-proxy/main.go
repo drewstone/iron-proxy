@@ -236,6 +236,15 @@ func main() {
 			slog.Any("cidrs", cfg.Proxy.UpstreamDenyCIDRs.Values),
 		)
 	}
+	// Validate has already compiled the doors once.
+	denyDoors, err := config.CompileDenyDoors(cfg.Proxy.UpstreamDenyDoors)
+	if err != nil {
+		logger.Error("initializing upstream deny doors", slog.String("error", err.Error()))
+		os.Exit(1)
+	}
+	if len(denyDoors) > 0 {
+		logger.Info("upstream deny doors active", slog.Any("doors", cfg.Proxy.UpstreamDenyDoors))
+	}
 
 	sshServer, sshListener, err := sshproxy.LoadFromNode(ctx, cfg.SSH, guard, auditFunc, logger)
 	if err == nil && *requireSSH && sshServer == nil {
@@ -279,6 +288,7 @@ func main() {
 		Pipeline:                      holder,
 		Resolver:                      resolver,
 		Guard:                         guard,
+		DenyDoors:                     denyDoors,
 		MCPPolicy:                     mcpHolder,
 		MCPGateway:                    gatewayHolder,
 		ResponseRetryHandler:          responseRetryHandler,

@@ -32,7 +32,11 @@ Single binary. Single YAML config.
   or loopback. Cloud metadata endpoints (`169.254.169.254`,
   `fd00:ec2::254`, and `fd20:ce::254`) and loopback are denied by default;
   override via `proxy.upstream_deny_cidrs` or
-  `IRON_PROXY_UPSTREAM_DENY_CIDRS`.
+  `IRON_PROXY_UPSTREAM_DENY_CIDRS`. A deny door
+  (`proxy.upstream_deny_doors` or `IRON_PROXY_UPSTREAM_DENY_DOORS`, a JSON
+  list of `{host, cidrs, ports}`) re-admits single denied addresses for one
+  exact host name on its listed ports only, for a proxy that denies its own
+  host yet must reach that host's public name.
 - **Boundary-level secret injection.** Workloads send proxy tokens; iron-proxy
   replaces them with real secrets before the request leaves. If the sandbox is
   compromised, the attacker gets tokens that are useless outside the proxy.

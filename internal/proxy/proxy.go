@@ -52,6 +52,7 @@ type Proxy struct {
 	transport            *http.Transport
 	resolver             *net.Resolver
 	guard                *dnsguard.Guard
+	doors                []config.DenyDoorRule
 	mcpPolicy            *mcp.PolicyHolder
 	mcpGateway           *mcpgateway.Holder
 	responseRetryHandler *responseretry.Handler
@@ -115,6 +116,9 @@ type Options struct {
 	// NPMRegistrySocket names an operator's npm registry cache (packuments and
 	// archives for public registry.npmjs.org reads). Empty disables it.
 	NPMRegistrySocket string
+	// DenyDoors re-admit a Guard-denied address for one exact host on its
+	// ports only (config.CompileDenyDoors validated them).
+	DenyDoors []config.DenyDoorRule
 }
 
 // New creates a new Proxy. In TLSModeMITM, certCache must be non-nil. In
@@ -141,6 +145,7 @@ func New(opts Options) *Proxy {
 		transport:            buildTransport(opts.Resolver, guard, opts.UpstreamResponseHeaderTimeout, opts.UpstreamProxy),
 		resolver:             opts.Resolver,
 		guard:                guard,
+		doors:                opts.DenyDoors,
 		mcpPolicy:            opts.MCPPolicy,
 		mcpGateway:           opts.MCPGateway,
 		responseRetryHandler: opts.ResponseRetryHandler,

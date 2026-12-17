@@ -62,7 +62,10 @@ weakens one as blocking until discussed.
   evaluation are not acceptable.
 - **Upstream IP deny.** Resolved upstream addresses are checked against
   `proxy.upstream_deny_cidrs` (loopback and `169.254.169.254` by default)
-  before dialing. Changes to the dialer must keep this check in place.
+  before dialing. Changes to the dialer must keep this check in place. A
+  deny door (`proxy.upstream_deny_doors`) re-admits a denied address only
+  for its exact host name, address and port, checked in `dialPrivate`
+  against the host the proxy resolved itself.
 - **Secret confinement.** Real secret values returned from any
   `internal/transform/secrets` resolver must never appear in:
   - logs (structured or otherwise),
