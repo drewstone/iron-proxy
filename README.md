@@ -992,11 +992,14 @@ A read qualifies only as an HTTPS GET of a package name (`/zod`,
 header outside the ones npm, pnpm, Yarn, Bun and Corepack send on public reads
 (`Accept`, `Accept-Encoding`, `Accept-Language`, `If-None-Match`,
 `If-Modified-Since`, `User-Agent`, `Connection`, `Npm-Auth-Type`,
-`Npm-Command`, `Npm-Session`, `Npm-Scope`, `Npm-In-Ci`, the `Pacote-*` headers
-and Node fetch's `Sec-Fetch-Mode`). A request carrying `Authorization`,
-`Cookie`, `Npm-Otp` or any other header goes to npmjs directly, as does
-anything when an upstream proxy is set. The cache receives only `Accept`,
-`Accept-Encoding` and the two conditional headers; the client receives only
+`Npm-Command`, `Npm-Session`, `Npm-Scope`, `Npm-In-Ci`, the `Pacote-*` headers,
+Node fetch's `Sec-Fetch-Mode`, and `Cache-Control` and `Pragma`). A request
+carrying `Authorization`, `Cookie`, `Npm-Otp` or any other header goes to
+npmjs directly, as does anything when an upstream proxy is set. The cache
+receives only `Accept`, `Accept-Encoding`, the two conditional headers, and
+`Cache-Control` and `Pragma`, so a read that asks for fresh metadata
+(`no-cache`) can make the cache fetch npmjs's current document and store it
+for every client; the client receives only
 the cache's status, body and caching headers. A cache that answers anything
 but 200, or 304 to a conditional request, within 10 s sends the request to
 npmjs. The registry cache is asked before the archive cache.

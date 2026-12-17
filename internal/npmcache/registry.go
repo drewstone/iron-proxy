@@ -29,14 +29,20 @@ const (
 
 var (
 	packumentPath = regexp.MustCompile(`^/(?:@` + npmName + `(?:%2[fF]|/))?` + npmName + `$`)
-	// Only these reach the cache: they choose the document and its encoding.
-	registryForwarded = []string{"Accept", "Accept-Encoding", "If-None-Match", "If-Modified-Since"}
-	// Sent by package managers on public reads and dropped before the cache.
-	// Authorization, Cookie and Npm-Otp are absent on purpose. pnpm sends
-	// Accept-Language on every read, and Node's fetch (Corepack fetching a
-	// package manager) adds Sec-Fetch-Mode; npmjs's answer depends on neither.
+	// Only these reach the cache: they choose the document and its encoding,
+	// and whether the cache may answer from its stored copy. A read asking
+	// for fresh metadata (Cache-Control no-cache or max-age=0, Pragma
+	// no-cache) makes the cache fetch npmjs's current document and store it,
+	// so a version published a moment ago reaches every box on the host.
+	registryForwarded = []string{"Accept", "Accept-Encoding", "If-None-Match", "If-Modified-Since", "Cache-Control", "Pragma"}
+	// Sent by package managers on public reads; those not forwarded are
+	// dropped before the cache. Authorization, Cookie and Npm-Otp are absent
+	// on purpose. pnpm sends Accept-Language on every read, and Node's fetch
+	// (Corepack fetching a package manager) adds Sec-Fetch-Mode; npmjs's
+	// answer depends on neither.
 	registryTolerated = map[string]bool{
 		"Accept": true, "Accept-Encoding": true, "If-None-Match": true, "If-Modified-Since": true,
+		"Cache-Control": true, "Pragma": true,
 		"User-Agent": true, "Connection": true, "Npm-Auth-Type": true, "Npm-Command": true,
 		"Npm-Session": true, "Npm-Scope": true, "Npm-In-Ci": true, "Pacote-Version": true,
 		"Pacote-Req-Type": true, "Pacote-Pkg-Id": true, "Pacote-Integrity": true,
