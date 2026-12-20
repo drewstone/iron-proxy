@@ -365,28 +365,112 @@ func (p *Proxy) serveTunnelWithReader(clientConn net.Conn, br *bufio.Reader, tar
 	// Wrap the conn so the peeked byte is not lost.
 	peekedConn := newPeekedConn(clientConn, br)
 
-	if first[0] == 0x16 {
+	isTLS := first[0] == 0x16
+	if isTLS && p.tlsMode == config.TLSModeSNIOnly {
+		// sni-only mode peeks SNI and TCP-passthroughs to the SNI host on
+		// port 443 (the CONNECT port is ignored to prevent port-pivot
+		// attacks); it never serves a request here.
+		return p.serveSNIPassthrough(peekedConn)
+	}
+	if !isTLS && !isHTTPMethodByte(first[0]) {
+		return fmt.Errorf("unsupported protocol (first byte 0x%02x) for target %s", first[0], target)
+	}
+
+	tc := &tunnelConn{Conn: peekedConn, start: time.Now()}
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tc.requests.Add(1)
+		p.handleHTTP(w, r, tunnelInfo)
+	})
+	if isTLS {
 		// TLS ClientHello: MITM
-		return p.serveTunnelTLS(peekedConn, target, tunnelInfo)
-	}
-
-	if isHTTPMethodByte(first[0]) {
+		err = p.serveTunnelTLS(tc, target, handler)
+	} else {
 		// Plain HTTP request
-		return p.serveTunnelHTTP(peekedConn, target, tunnelInfo)
+		err = p.serveTunnelHTTP(tc, handler)
 	}
-
-	return fmt.Errorf("unsupported protocol (first byte 0x%02x) for target %s", first[0], target)
+	p.logTunnelEnd(target, tc, err)
+	return err
 }
 
-// serveTunnelTLS handles the TLS branch of a tunnel connection. In MITM mode
-// it terminates TLS and serves HTTP via handleHTTP; in sni-only mode it
-// peeks SNI and TCP-passthroughs to the SNI host on port 443 (the CONNECT
-// port is ignored to prevent port-pivot attacks).
-func (p *Proxy) serveTunnelTLS(clientConn net.Conn, target string, tunnelInfo *transform.TunnelInfo) error {
-	if p.tlsMode == config.TLSModeSNIOnly {
-		return p.serveSNIPassthrough(clientConn)
-	}
+// tunnelConn is the client side of one MITM or plain-HTTP tunnel. It counts
+// the bytes each way and the requests that reached handleHTTP, and keeps the
+// first read and write error, so a tunnel that ends before any request, and
+// so writes no audit line, can still say how it ended.
+type tunnelConn struct {
+	net.Conn
+	start             time.Time
+	in, out, requests atomic.Int64
 
+	mu                sync.Mutex
+	readErr, writeErr error
+}
+
+func (c *tunnelConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	c.in.Add(int64(n))
+	if err != nil {
+		c.mu.Lock()
+		if c.readErr == nil {
+			c.readErr = err
+		}
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+func (c *tunnelConn) Write(b []byte) (int, error) {
+	n, err := c.Conn.Write(b)
+	c.out.Add(int64(n))
+	if err != nil {
+		c.mu.Lock()
+		if c.writeErr == nil {
+			c.writeErr = err
+		}
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+// logTunnelEnd records how a tunnel ended. A tunnel that served a request is
+// on the audit path already and is logged at Debug. One that ended before any
+// request is not, so it is logged at Warn: with the CONNECT audit line it is
+// the only record of a client that saw the tunnel reset (us1, 20 Dec).
+func (p *Proxy) logTunnelEnd(target string, c *tunnelConn, err error) {
+	requests := c.requests.Load()
+	level, msg := slog.LevelDebug, "tunnel ended"
+	if requests == 0 {
+		level, msg = slog.LevelWarn, "tunnel ended before a request"
+	}
+	ctx := context.Background()
+	if !p.logger.Enabled(ctx, level) {
+		return
+	}
+	c.mu.Lock()
+	readErr, writeErr := c.readErr, c.writeErr
+	c.mu.Unlock()
+	p.logger.LogAttrs(ctx, level, msg,
+		slog.String("target", target),
+		slog.String("remote_addr", c.RemoteAddr().String()),
+		slog.Int64("requests", requests),
+		slog.Int64("bytes_in", c.in.Load()),
+		slog.Int64("bytes_out", c.out.Load()),
+		slog.Int64("duration_ms", time.Since(c.start).Milliseconds()),
+		slog.String("read_error", errorText(readErr)),
+		slog.String("write_error", errorText(writeErr)),
+		slog.String("error", errorText(err)),
+	)
+}
+
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// serveTunnelTLS terminates a MITM tunnel's TLS and serves its HTTP requests
+// through handler.
+func (p *Proxy) serveTunnelTLS(clientConn net.Conn, target string, handler http.Handler) error {
 	tlsConn := tls.Server(clientConn, &tls.Config{
 		GetCertificate: p.getCertificate,
 		NextProtos:     []string{"h2", "http/1.1"}, // offer HTTP/2 to tunnelled clients
@@ -397,18 +481,14 @@ func (p *Proxy) serveTunnelTLS(clientConn net.Conn, target string, tunnelInfo *t
 		return fmt.Errorf("TLS handshake for %s: %w", target, err)
 	}
 
-	return serveOneHTTPConn(tlsConn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p.handleHTTP(w, r, tunnelInfo)
-	}))
+	return serveOneHTTPConn(tlsConn, handler)
 }
 
-// serveTunnelHTTP serves plain HTTP requests through the normal handleHTTP handler.
-func (p *Proxy) serveTunnelHTTP(clientConn net.Conn, target string, tunnelInfo *transform.TunnelInfo) error {
+// serveTunnelHTTP serves a tunnel's plain HTTP requests through handler.
+func (p *Proxy) serveTunnelHTTP(clientConn net.Conn, handler http.Handler) error {
 	defer clientConn.Close()
 
-	return serveOneHTTPConn(clientConn, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		p.handleHTTP(w, r, tunnelInfo)
-	}))
+	return serveOneHTTPConn(clientConn, handler)
 }
 
 func serveOneHTTPConn(conn net.Conn, handler http.Handler) error {
