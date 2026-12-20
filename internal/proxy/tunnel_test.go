@@ -8,6 +8,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -24,6 +25,11 @@ import (
 
 func startTunnelProxy(t *testing.T, transforms []transform.Transformer) (*Proxy, string, *x509.CertPool) {
 	t.Helper()
+	return startTunnelProxyWithLogger(t, transforms, testLogger())
+}
+
+func startTunnelProxyWithLogger(t *testing.T, transforms []transform.Transformer, logger *slog.Logger) (*Proxy, string, *x509.CertPool) {
+	t.Helper()
 
 	caCert, caKey := generateTestCA(t)
 	cache, err := certcache.NewFromCA(caCert, caKey, 100, 72*time.Hour)
@@ -37,7 +43,7 @@ func startTunnelProxy(t *testing.T, transforms []transform.Transformer) (*Proxy,
 		TunnelAddr: "127.0.0.1:0",
 		CertCache:  cache,
 		Pipeline:   holder,
-		Logger:     testLogger(),
+		Logger:     logger,
 	})
 
 	// Start tunnel listener
@@ -918,5 +924,151 @@ func TestServeOneHTTPConn_HijackWaitsForHandler(t *testing.T) {
 	case <-serveReturned:
 	case <-time.After(5 * time.Second):
 		t.Fatal("serveOneHTTPConn did not return after the hijacking handler finished")
+	}
+}
+
+// tunnelEndRecorder keeps the proxy's tunnel-end records.
+type tunnelEndRecorder struct {
+	records chan slog.Record
+}
+
+func (h *tunnelEndRecorder) Enabled(context.Context, slog.Level) bool { return true }
+
+func (h *tunnelEndRecorder) Handle(_ context.Context, r slog.Record) error {
+	if r.Message == "tunnel ended" || r.Message == "tunnel ended before a request" {
+		h.records <- r.Clone()
+	}
+	return nil
+}
+
+func (h *tunnelEndRecorder) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h *tunnelEndRecorder) WithGroup(string) slog.Handler      { return h }
+
+func recordAttrs(r slog.Record) map[string]slog.Value {
+	attrs := map[string]slog.Value{}
+	r.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value
+		return true
+	})
+	return attrs
+}
+
+// A tunnel that ends before any request reached handleHTTP writes no audit
+// line, so it says at Warn how it ended (us1 20 Dec: pnpm saw ECONNRESET on
+// tunnels that left only their CONNECT line). One that served a request is on
+// the audit path already and stays at Debug.
+func TestTunnel_EndIsLogged(t *testing.T) {
+	const fakeHost = "mitm.example.com"
+	tests := []struct {
+		name string
+		// client drives the tunnel after the CONNECT 200 and closes it.
+		client       func(t *testing.T, conn net.Conn, br *bufio.Reader, caPool *x509.CertPool)
+		level        slog.Level
+		message      string
+		requests     int64
+		bytesIn      int64 // -1: any positive count
+		readError    string
+		anyReadError bool
+	}{
+		{
+			name: "TLS handshake, then close with no request",
+			client: func(t *testing.T, conn net.Conn, _ *bufio.Reader, caPool *x509.CertPool) {
+				tlsConn := tls.Client(conn, &tls.Config{RootCAs: caPool, ServerName: fakeHost})
+				require.NoError(t, tlsConn.Handshake())
+				require.NoError(t, tlsConn.Close())
+			},
+			level:        slog.LevelWarn,
+			message:      "tunnel ended before a request",
+			requests:     0,
+			bytesIn:      -1,
+			anyReadError: true,
+		},
+		{
+			name: "plain HTTP cut off mid request line",
+			client: func(t *testing.T, conn net.Conn, _ *bufio.Reader, _ *x509.CertPool) {
+				_, err := conn.Write([]byte("G"))
+				require.NoError(t, err)
+				require.NoError(t, conn.Close())
+			},
+			level:     slog.LevelWarn,
+			message:   "tunnel ended before a request",
+			requests:  0,
+			bytesIn:   1,
+			readError: "EOF",
+		},
+		{
+			name: "one request served, then close",
+			client: func(t *testing.T, conn net.Conn, _ *bufio.Reader, caPool *x509.CertPool) {
+				tlsConn := tls.Client(conn, &tls.Config{RootCAs: caPool, ServerName: fakeHost})
+				require.NoError(t, tlsConn.Handshake())
+				req, err := http.NewRequest("GET", "https://"+fakeHost+"/one", nil)
+				require.NoError(t, err)
+				require.NoError(t, req.Write(tlsConn))
+				resp, err := http.ReadResponse(bufio.NewReader(tlsConn), req)
+				require.NoError(t, err)
+				_, err = io.ReadAll(resp.Body)
+				require.NoError(t, err)
+				require.NoError(t, resp.Body.Close())
+				require.NoError(t, tlsConn.Close())
+			},
+			level:        slog.LevelDebug,
+			message:      "tunnel ended",
+			requests:     1,
+			bytesIn:      -1,
+			anyReadError: true,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = fmt.Fprint(w, "ok") // Background handler: the client asserts the body.
+			}))
+			defer upstream.Close()
+
+			recorder := &tunnelEndRecorder{records: make(chan slog.Record, 4)}
+			p, tunnelAddr, caPool := startTunnelProxyWithLogger(t, nil, slog.New(recorder))
+			upstreamAddr := upstream.Listener.Addr().String()
+			p.transport = &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+					return (&net.Dialer{Timeout: 5 * time.Second}).DialContext(ctx, network, upstreamAddr)
+				},
+			}
+
+			conn, err := net.DialTimeout("tcp", tunnelAddr, 5*time.Second)
+			require.NoError(t, err)
+			defer conn.Close()
+			_, err = fmt.Fprintf(conn, "CONNECT %s:443 HTTP/1.1\r\nHost: %s:443\r\n\r\n", fakeHost, fakeHost)
+			require.NoError(t, err)
+			br := bufio.NewReader(conn)
+			resp, err := http.ReadResponse(br, nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+
+			tc.client(t, conn, br, caPool)
+
+			var record slog.Record
+			select {
+			case record = <-recorder.records:
+			case <-time.After(5 * time.Second):
+				t.Fatal("no tunnel-end record")
+			}
+			require.Equal(t, tc.level, record.Level)
+			require.Equal(t, tc.message, record.Message)
+			attrs := recordAttrs(record)
+			require.Equal(t, fakeHost+":443", attrs["target"].String())
+			require.Equal(t, tc.requests, attrs["requests"].Int64())
+			if tc.bytesIn < 0 {
+				require.Positive(t, attrs["bytes_in"].Int64())
+			} else {
+				require.Equal(t, tc.bytesIn, attrs["bytes_in"].Int64())
+			}
+			if !tc.anyReadError {
+				require.Equal(t, tc.readError, attrs["read_error"].String())
+			}
+			for _, key := range []string{"remote_addr", "bytes_out", "duration_ms", "write_error", "error"} {
+				require.Contains(t, attrs, key)
+			}
+		})
 	}
 }
