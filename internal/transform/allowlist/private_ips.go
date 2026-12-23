@@ -12,10 +12,15 @@ import (
 type privateRule struct {
 	hostmatch.Rule
 	privateIPs []netip.Prefix
+	except     *hostmatch.Matcher // hosts a wildcard leaves out; nil for every other rule
+}
+
+func (r privateRule) matchesHost(host string) bool {
+	return r.MatchesHost(host) && (r.except == nil || !r.except.Matches(host))
 }
 
 func (r privateRule) matchesHTTP(req *http.Request, host string) bool {
-	return (r.Paths == nil || !strings.ContainsAny(req.URL.EscapedPath(), "%\\;")) && r.MatchesRequestToHost(req, host)
+	return r.matchesHost(host) && (r.Paths == nil || !strings.ContainsAny(req.URL.EscapedPath(), "%\\;")) && r.MatchesRequestToHost(req, host)
 }
 func (a *Allowlist) PrivateIPs(req *http.Request) []netip.Prefix {
 	var prefixes []netip.Prefix

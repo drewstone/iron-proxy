@@ -344,6 +344,20 @@ or `..` segments (including `..;` and `..\` forms), or whose request target is
 not origin-form or absolute-form are rejected with `400 Bad Request` before any
 transform runs.
 
+**Wildcards with exceptions:** Entries are ORed, so a wildcard in `domains`
+opens every host it covers, a host with a narrower entry in `rules` included.
+`wildcards` allows a zone and leaves named hosts out of that grant; an excepted
+host is reached only through its own entry, if it has one:
+
+```yaml
+wildcards:
+  - host: "*.example.com"
+    except: ["*.id.example.com", "*.controller.example.com"]
+```
+
+`except` takes the same patterns as `domains`. It is required and cannot be
+empty: an unrestricted wildcard belongs in `domains`.
+
 **Warn mode:** Set `warn: true` to observe what the allowlist would block without
 actually enforcing it. Requests that would be rejected are allowed through but
 annotated with `"action": "warn"` in the transform trace. This is useful for
