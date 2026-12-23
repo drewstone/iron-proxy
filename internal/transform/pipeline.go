@@ -129,7 +129,7 @@ func (p *Pipeline) EmitAudit(result *PipelineResult) {
 
 // RejectReasonHeader carries a refusal's machine-readable code, and
 // RejectMessageHeader its one plain sentence: the refused host (never a path,
-// query or credential) and how the sandbox's owner allows it.
+// query or credential) and why it was refused.
 const (
 	RejectReasonHeader  = "X-Egress-Reject-Reason"
 	RejectMessageHeader = "X-Egress-Reject-Message"
@@ -139,16 +139,35 @@ const (
 // same pair the audit line records as host and rejected_by, so the sandbox
 // sees the cause in-band instead of a 403 identical to an upstream one.
 func forbiddenResponse(req *http.Request, policy string) *http.Response {
-	host := req.Host
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
+	host := refusedHost(req)
 	code, nextStep := "EGRESS_REQUEST_REFUSED", "The "+policy+" policy refused this request; box.egress.denials() lists every refusal."
 	message := "This sandbox's egress " + policy + " policy refused this request (" + code + "); box.egress.denials() lists every refusal"
 	if policy == "allowlist" {
 		code, nextStep = "EGRESS_DOMAIN_NOT_ALLOWED", "Add "+host+" to egressPolicy.allowDomains (box.egress.update); a listed host is refused only for a method or path outside its rule."
 		message = host + " is not on this sandbox's egress allowlist (" + code + "); its owner can add it with: tangle sandbox egress <sandbox> --allow-domain " + host
 	}
+	return refusal(req, host, policy, code, nextStep, message)
+}
+
+// OutsideRuleResponse is the allowlist's refusal of a request to a host one of
+// its rules lists, for a method and path no rule admits. Allowing the host
+// would change nothing, so it says the request is outside the host's rule.
+func OutsideRuleResponse(req *http.Request) *http.Response {
+	host := refusedHost(req)
+	code := "EGRESS_REQUEST_REFUSED"
+	return refusal(req, host, "allowlist", code,
+		"The allowlist admits "+host+" only for the methods and paths its rule names; box.egress.denials() lists this refusal.",
+		host+" is on this sandbox's egress allowlist, but this method and path are outside its rule ("+code+")")
+}
+
+func refusedHost(req *http.Request) string {
+	if h, _, err := net.SplitHostPort(req.Host); err == nil {
+		return h
+	}
+	return req.Host
+}
+
+func refusal(req *http.Request, host, policy, code, nextStep, message string) *http.Response {
 	body, _ := json.Marshal(map[string]string{"code": code, "host": host, "policy": policy, "nextStep": nextStep})
 	// A CONNECT refusal's body reaches no client: these headers, and the status
 	// line the tunnel writes from the message, are what clients show.
