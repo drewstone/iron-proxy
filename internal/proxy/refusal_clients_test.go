@@ -60,8 +60,10 @@ func TestRefusalThroughClients(t *testing.T) {
 		require.Contains(t, out, "CONNECT tunnel failed, response 403")
 	})
 
+	// pip names a failed fetch only in its retry warning, which it prints by
+	// default (five retries); with no retry it says only that nothing matched.
 	t.Run("pip", func(t *testing.T) {
-		out := runClient(t, "python3", "-m", "pip", "download", "--no-deps", "--retries", "0", "--timeout", "10",
+		out := runClient(t, "python3", "-m", "pip", "download", "--no-deps", "--retries", "1", "--timeout", "10",
 			"--proxy", proxy, "--index-url", "https://denied-pip.test/simple/", "--dest", t.TempDir(), "example-package")
 		require.Contains(t, out, "Tunnel connection failed: 403 "+refusalSentence("denied-pip.test"))
 	})
