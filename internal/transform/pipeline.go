@@ -127,6 +127,14 @@ func (p *Pipeline) EmitAudit(result *PipelineResult) {
 	}
 }
 
+// RejectReasonHeader carries a refusal's machine-readable code, and
+// RejectMessageHeader its one plain sentence: the refused host (never a path,
+// query or credential) and how the sandbox's owner allows it.
+const (
+	RejectReasonHeader  = "X-Egress-Reject-Reason"
+	RejectMessageHeader = "X-Egress-Reject-Message"
+)
+
 // forbiddenResponse names the refused host and the refusing transform, the
 // same pair the audit line records as host and rejected_by, so the sandbox
 // sees the cause in-band instead of a 403 identical to an upstream one.
@@ -136,17 +144,24 @@ func forbiddenResponse(req *http.Request, policy string) *http.Response {
 		host = h
 	}
 	code, nextStep := "EGRESS_REQUEST_REFUSED", "The "+policy+" policy refused this request; box.egress.denials() lists every refusal."
+	message := "This sandbox's egress " + policy + " policy refused this request (" + code + "); box.egress.denials() lists every refusal"
 	if policy == "allowlist" {
 		code, nextStep = "EGRESS_DOMAIN_NOT_ALLOWED", "Add "+host+" to egressPolicy.allowDomains (box.egress.update); a listed host is refused only for a method or path outside its rule."
+		message = host + " is not on this sandbox's egress allowlist (" + code + "); its owner can add it with: tangle sandbox egress <sandbox> --allow-domain " + host
 	}
 	body, _ := json.Marshal(map[string]string{"code": code, "host": host, "policy": policy, "nextStep": nextStep})
+	// A CONNECT refusal's body reaches no client: these headers, and the status
+	// line the tunnel writes from the message, are what clients show.
+	header := http.Header{"Content-Type": {"application/json"}}
+	header.Set(RejectReasonHeader, code)
+	header.Set(RejectMessageHeader, message)
 	return &http.Response{
 		StatusCode:    http.StatusForbidden,
 		Status:        "403 Forbidden",
 		Proto:         "HTTP/1.1",
 		ProtoMajor:    1,
 		ProtoMinor:    1,
-		Header:        http.Header{"Content-Type": {"application/json"}},
+		Header:        header,
 		Body:          io.NopCloser(strings.NewReader(string(body))),
 		Request:       req,
 		ContentLength: int64(len(body)),
