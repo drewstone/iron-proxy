@@ -90,6 +90,38 @@ func (p *Proxy) serveTunnelProxyHTTP(conn net.Conn) error {
 	}))
 }
 
+// writeNamedRefusal answers a refused CONNECT whose response names its cause
+// (transform.RejectMessageHeader) on the raw connection, with that sentence as
+// the status line's reason phrase: a client shows nothing of a CONNECT
+// answer's body, and Go's server writes only the standard phrase. It reports
+// false, writing nothing, when the response names no cause or the connection
+// cannot be taken over.
+func writeNamedRefusal(w http.ResponseWriter, resp *http.Response) bool {
+	reason := resp.Header.Get(transform.RejectMessageHeader)
+	hj, ok := w.(http.Hijacker)
+	if reason == "" || !ok {
+		return false
+	}
+	conn, rw, err := hj.Hijack()
+	if err != nil {
+		return false
+	}
+	defer conn.Close()
+	var body []byte
+	if resp.Body != nil {
+		body, _ = io.ReadAll(resp.Body)
+	}
+	header := resp.Header.Clone()
+	header.Set("Content-Length", strconv.Itoa(len(body)))
+	header.Set("Connection", "close")
+	fmt.Fprintf(rw, "HTTP/1.1 %d %s\r\n", resp.StatusCode, reason)
+	_ = header.Write(rw)
+	_, _ = rw.WriteString("\r\n")
+	_, _ = rw.Write(body)
+	_ = rw.Flush()
+	return true
+}
+
 // handleTunnelCONNECT handles HTTP CONNECT tunnel requests.
 func (p *Proxy) handleTunnelCONNECT(w http.ResponseWriter, req *http.Request) {
 	host := req.Host
@@ -111,6 +143,9 @@ func (p *Proxy) handleTunnelCONNECT(w http.ResponseWriter, req *http.Request) {
 		// not a thousand. The decision above stands either way.
 		if rejectResp.StatusCode == http.StatusForbidden {
 			p.connectTarpit.hold(req.Context(), p.shutdownCtx.Done(), host, rejectResp.StatusCode)
+		}
+		if writeNamedRefusal(w, rejectResp) {
+			return
 		}
 		p.writeResponse(w, rejectResp)
 		return

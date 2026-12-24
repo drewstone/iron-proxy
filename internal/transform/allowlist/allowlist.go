@@ -128,6 +128,11 @@ func (a *Allowlist) TransformRequest(_ context.Context, tctx *transform.Transfor
 		tctx.Annotate("action", "warn")
 		return &transform.TransformResult{Action: transform.ActionContinue}, nil
 	}
+	// A rule lists the host, but none admits this method and path: saying the
+	// host is not on the allowlist would send its owner to add a listed host.
+	if authority && !tctx.TunnelAdmission && slices.ContainsFunc(a.rules, func(rule privateRule) bool { return rule.matchesHost(host) }) {
+		return &transform.TransformResult{Action: transform.ActionReject, Response: transform.OutsideRuleResponse(req)}, nil
+	}
 	return &transform.TransformResult{Action: transform.ActionReject}, nil
 }
 

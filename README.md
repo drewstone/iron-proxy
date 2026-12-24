@@ -329,7 +329,14 @@ metadata ranges cannot be added through this setting.
 ### Allowlist
 
 Default-deny. Requests must match at least one domain glob or CIDR to proceed.
-Unmatched requests get a `403 Forbidden`.
+Unmatched requests get a 403 that says why: header `X-Egress-Reject-Reason`
+holds the code (`EGRESS_DOMAIN_NOT_ALLOWED`) and `X-Egress-Reject-Message` one
+sentence naming the host and the call that allows it. A request to a host a
+rule lists, for a method and path no rule admits, gets `EGRESS_REQUEST_REFUSED`
+and a sentence saying the request is outside the host's rule. A refused
+`CONNECT` has the sentence as its status line's reason phrase, because clients
+do not show a `CONNECT` answer's body. The sentence never carries a path, query
+or credential.
 
 Domain patterns use glob matching: `*.example.com` matches any subdomain and
 `example.com` itself. Matching is ASCII case-insensitive; write
