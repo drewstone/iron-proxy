@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"gopkg.in/yaml.v3"
 
 	"github.com/ironsh/iron-proxy/internal/hostmatch"
 	"github.com/ironsh/iron-proxy/internal/transform"
@@ -380,6 +381,82 @@ func TestAllowlist_FlatDomainsAndRulesMixed(t *testing.T) {
 	// Rule: only GET
 	require.Equal(t, transform.ActionContinue, resultWithMethodAndPath(t, a, "restricted.com", "GET", "/").Action)
 	require.Equal(t, transform.ActionReject, resultWithMethodAndPath(t, a, "restricted.com", "POST", "/").Action)
+}
+
+func TestAllowlist_WildcardExcept(t *testing.T) {
+	cfg := allowlistConfig{
+		Rules: []hostmatch.RuleConfig{{Host: "id.example.com", Methods: []string{"GET"}, Paths: []string{"/v1/plans"}}},
+		Wildcards: []wildcardConfig{{
+			Host:   "*.example.com",
+			Except: []string{"*.id.example.com", "*.controller.example.com"},
+		}},
+	}
+	a, err := newFromConfig(cfg)
+	require.NoError(t, err)
+
+	cases := []struct {
+		name, host, method, path string
+		want                     transform.TransformAction
+	}{
+		{"apex", "example.com", "GET", "/", transform.ActionContinue},
+		{"any subdomain", "new.example.com", "POST", "/x", transform.ActionContinue},
+		{"any depth", "a.b.example.com", "GET", "/", transform.ActionContinue},
+		{"scoped host keeps its rule", "id.example.com", "GET", "/v1/plans", transform.ActionContinue},
+		{"scoped host is not widened by method", "id.example.com", "POST", "/v1/plans", transform.ActionReject},
+		{"scoped host is not widened by path", "id.example.com", "GET", "/v1/keys", transform.ActionReject},
+		{"below a scoped host", "gateway.id.example.com", "GET", "/v1/plans", transform.ActionReject},
+		{"excepted host", "controller.example.com", "GET", "/", transform.ActionReject},
+		{"excepted host in upper case", "Controller.Example.COM", "GET", "/", transform.ActionReject},
+		{"excepted host with a port", "controller.example.com:4095", "GET", "/", transform.ActionReject},
+		{"excepted host with a trailing dot", "controller.example.com.", "GET", "/", transform.ActionReject},
+		{"below an excepted host", "admin.controller.example.com", "GET", "/", transform.ActionReject},
+		{"name that only starts like an excepted host", "controller-docs.example.com", "GET", "/", transform.ActionContinue},
+		{"other domain", "example.com.evil.test", "GET", "/", transform.ActionReject},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, resultWithMethodAndPath(t, a, tc.host, tc.method, tc.path).Action)
+		})
+	}
+}
+
+func TestAllowlist_WildcardExceptOnTunnelAdmission(t *testing.T) {
+	a, err := newFromConfig(allowlistConfig{Wildcards: []wildcardConfig{{
+		Host: "*.example.com", Except: []string{"*.controller.example.com"},
+	}}})
+	require.NoError(t, err)
+
+	for target, want := range map[string]transform.TransformAction{
+		"new.example.com:443":              transform.ActionContinue,
+		"controller.example.com:443":       transform.ActionReject,
+		"admin.controller.example.com:443": transform.ActionReject,
+	} {
+		req := httptest.NewRequest(http.MethodConnect, "http://"+target, nil)
+		req.Host = target
+		res, err := a.TransformRequest(context.Background(), &transform.TransformContext{TunnelAdmission: true}, req)
+		require.NoError(t, err)
+		require.Equal(t, want, res.Action, target)
+	}
+}
+
+// A wildcard without exceptions belongs in domains. Refusing it here means a
+// misspelled or dropped except list stops the proxy and never opens the zone.
+func TestAllowlist_WildcardRequiresExcept(t *testing.T) {
+	for name, raw := range map[string]string{
+		"missing":      "wildcards: [{host: '*.example.com'}]",
+		"empty":        "wildcards: [{host: '*.example.com', except: []}]",
+		"misspelled":   "wildcards: [{host: '*.example.com', excepts: ['a.example.com']}]",
+		"empty name":   "wildcards: [{host: '*.example.com', except: ['']}]",
+		"exact host":   "wildcards: [{host: 'example.com', except: ['a.example.com']}]",
+		"without host": "wildcards: [{except: ['a.example.com']}]",
+	} {
+		t.Run(name, func(t *testing.T) {
+			var node yaml.Node
+			require.NoError(t, yaml.Unmarshal([]byte(raw), &node))
+			_, err := factory(node, nil)
+			require.Error(t, err)
+		})
+	}
 }
 
 func TestAllowlist_RuleWithCIDR(t *testing.T) {
