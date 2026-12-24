@@ -26,6 +26,8 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -su
   -addext basicConstraints=critical,CA:TRUE -addext keyUsage=critical,keyCertSign,cRLSign \
   -keyout "$W/ca.key" -out "$W/ca.crt" 2>/dev/null || exit 1
 
+: > "$W/user.npmrc"; : > "$W/global.npmrc"
+
 # start_proxy <port base> <hold ms> <log>: the proxy keeps this shell's own
 # HTTPS_PROXY, so inside a box its upstream reads go through the box's proxy.
 start_proxy() {
@@ -47,7 +49,8 @@ via() { # via <port base> <command...>: a client that knows only this proxy
   local p="http://127.0.0.1:$(($1 + 2))"; shift
   env HTTPS_PROXY="$p" HTTP_PROXY="$p" https_proxy="$p" http_proxy="$p" NO_PROXY= no_proxy= \
     NODE_EXTRA_CA_CERTS="$W/ca.crt" SSL_CERT_FILE="$W/ca.crt" CURL_CA_BUNDLE="$W/ca.crt" GIT_SSL_CAINFO="$W/ca.crt" \
-    npm_config_registry=https://registry.npmjs.org/ npm_config_userconfig=/dev/null npm_config_globalconfig=/dev/null \
+    npm_config_registry=https://registry.npmjs.org/ npm_config_userconfig="$W/user.npmrc" npm_config_globalconfig="$W/global.npmrc" \
+    npm_config_cafile="$W/ca.crt" \
     npm_config_fetch_retry_mintimeout=1000 npm_config_fetch_retry_maxtimeout=10000 npm_config_fetch_retries=3 "$@"
 }
 
@@ -58,7 +61,7 @@ one() { # one <condition> <round> <hold> <port base> <cpus>
   local pid=$LAST
   cp -r "$W/b" "$dir"
   t0=$(date +%s%N)
-  (cd "$dir" && via "$4" timeout 170 taskset -c "$5" node "$W/pnpm/package/bin/pnpm.cjs" install --frozen-lockfile \
+  (cd "$dir" && via "$4" timeout 120 taskset -c "$5" node "$W/pnpm/package/bin/pnpm.cjs" install --frozen-lockfile \
     --ignore-scripts --store-dir "$W/store-$id" --reporter=append-only > "$W/$id.out" 2>&1)
   rc=$?; t1=$(date +%s%N)
   kill "$pid" 2>/dev/null
@@ -69,8 +72,29 @@ one() { # one <condition> <round> <hold> <port base> <cpus>
     "$(grep -cE 'Will retry|ECONNRESET|socket hang up' "$W/$id.out")"
   grep 'tunnel ended before a request' "$log" | grep -o '"duration_ms":[0-9]*' | cut -d: -f2 | sort -n | uniq -c |
     awk -v id="$id" 'BEGIN{printf "AGES %s", id} {printf " %sms:%s", $2, $1} END{print ""}'
-  [ "$rc" = 0 ] || tail -4 "$W/$id.out" | cut -c1-300
+  [ "$rc" = 0 ] || grep -m2 -E 'reason:|ERR_|ERROR' "$W/$id.out" | cut -c1-300
   rm -rf "$dir" "$W/store-$id"
+  return "$rc"
+}
+
+# lone <hold> <port base> <cpus>: 60 requests one after another, each on its
+# own tunnel, through https-proxy-agent; counts the failures by message.
+lone() {
+  start_proxy "$2" "$1" "$W/lone-$1-$2.proxy" || return 1
+  local pid=$LAST
+  (cd "$W/h" && via "$2" timeout 60 taskset -c "$3" node -e "
+const { HttpsProxyAgent } = require('https-proxy-agent');
+const https = require('https');
+const seen = {}; let ms = 0, ok = 0;
+const one = () => new Promise((done) => {
+  const t = performance.now();
+  const end = (k) => { seen[k] = (seen[k] || 0) + 1; if (k === 'ok') { ms += performance.now() - t; ok++; } done(); };
+  https.get('https://registry.npmjs.org/is-odd', { agent: new HttpsProxyAgent(process.env.HTTPS_PROXY) },
+    (r) => { r.resume(); r.on('end', () => end('ok')); }).on('error', (e) => end(e.code + ' ' + e.message));
+});
+(async () => { for (let i = 0; i < 60; i++) await one();
+  console.log('LONE hold=$1 cpus=$3', JSON.stringify(seen), 'mean_ok_ms', (ms / ok).toFixed(1)); })();" 2>&1 | tail -3)
+  kill "$pid" 2>/dev/null
 }
 
 series() { # series <condition> <port base> <cpus>
@@ -101,8 +125,12 @@ hellos() { # what each client's ClientHello looks like at the proxy
   command -v bun > /dev/null && hello bun bun -e "await fetch('$u')"
 }
 
-hellos
+hellos | cut -c1-200
 last=$(($(nproc) - 1))
+n=28000
+for h in 0 5 10 20 40 80; do lone "$h" "$n" "0-$last"; n=$((n + 10)); done
+# The harness must be able to install at all before its counts mean anything.
+one pilot 0 80 20000 "0-$last" || { echo "pilot install failed"; head -20 "$W/pilot-0-80.out" | cut -c1-300; exit 1; }
 if [ "$last" -ge 3 ]; then
   for _ in 1 2 3; do taskset -c 0 sh -c 'while :; do :; done' & echo $! >> "$PIDS"; done
   series starved 21000 0 > "$W/starved.txt" 2>&1 & s=$!
