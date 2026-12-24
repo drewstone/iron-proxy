@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"slices"
 	"strconv"
 	"sync"
@@ -509,6 +510,19 @@ func (p *Proxy) serveTunnelTLS(clientConn net.Conn, target string, handler http.
 	tlsConn := tls.Server(clientConn, &tls.Config{
 		GetCertificate: p.getCertificate,
 		NextProtos:     []string{"h2", "http/1.1"}, // offer HTTP/2 to tunnelled clients
+		GetConfigForClient: func(h *tls.ClientHelloInfo) (*tls.Config, error) {
+			p.logger.Info("client hello",
+				slog.String("sni", h.ServerName),
+				slog.String("ciphers", fmt.Sprintf("%x", h.CipherSuites)),
+				slog.String("alpn", fmt.Sprintf("%q", h.SupportedProtos)),
+				slog.String("curves", fmt.Sprintf("%d", h.SupportedCurves)),
+				slog.String("extensions", fmt.Sprintf("%d", h.Extensions)),
+			)
+			if ms, err := strconv.Atoi(os.Getenv("HELLO_HOLD_MS")); err == nil && ms > 0 {
+				time.Sleep(time.Duration(ms) * time.Millisecond)
+			}
+			return nil, nil
+		},
 	})
 	defer func() { _ = tlsConn.Close() }()
 
