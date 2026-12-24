@@ -915,6 +915,11 @@ detect the inner protocol:
 - **Plain HTTP:** serves the request directly through the transform
   pipeline.
 
+The answer to a TLS ClientHello from a Node http agent (npm, pnpm,
+`https-proxy-agent`) waits 40 ms, except on the model route: Node v22.24.0,
+v24.24.0 and v26.15.0 reset a tunnel answered sooner
+([nodejs/node#68144](https://github.com/nodejs/node/issues/68144)).
+
 **HTTP CONNECT example:**
 
 ```bash

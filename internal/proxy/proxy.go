@@ -72,6 +72,10 @@ type Proxy struct {
 	// connectTarpit delays the answer to a CONNECT refused again and again
 	// for the same target (refusal_tarpit.go); nil when disabled.
 	connectTarpit *refusalTarpit
+
+	// nodeHelloHold delays the answer to a Node agent's ClientHello
+	// (node_hello_hold.go). Overridable in tests.
+	nodeHelloHold time.Duration
 }
 
 const notReadyMessage = "proxy is not ready: awaiting control-plane config"
@@ -153,6 +157,7 @@ func New(opts Options) *Proxy {
 		shutdownCtx:          shutdownCtx,
 		shutdownCancel:       shutdownCancel,
 		connectTarpit:        newConnectTarpit(opts.RefusalTarpitDelay, opts.RefusalTarpitAfter),
+		nodeHelloHold:        defaultNodeHelloHold,
 	}
 
 	p.httpServer = &http.Server{
