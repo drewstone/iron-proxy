@@ -509,6 +509,10 @@ func (p *Proxy) serveTunnelTLS(clientConn net.Conn, target string, handler http.
 	tlsConn := tls.Server(clientConn, &tls.Config{
 		GetCertificate: p.getCertificate,
 		NextProtos:     []string{"h2", "http/1.1"}, // offer HTTP/2 to tunnelled clients
+		GetConfigForClient: func(hello *tls.ClientHelloInfo) (*tls.Config, error) {
+			p.holdNodeHello(target, hello)
+			return nil, nil // nil keeps this config
+		},
 	})
 	defer func() { _ = tlsConn.Close() }()
 
