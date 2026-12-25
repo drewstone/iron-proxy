@@ -103,6 +103,11 @@ func (peer *projectionPeer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(path, "/v1/broken/"):
 		sse()
 		peer.writeBroken(w, slug, value)
+	case strings.HasPrefix(path, "/v1/numbered/"):
+		sse()
+		for i, ev := range numberedEvents(slug, value) {
+			writeEvent(w, ev.name, strings.TrimSuffix(ev.data, "}")+fmt.Sprintf(`,"sequence_number":%d}`, i))
+		}
 	case strings.HasPrefix(path, "/v1/identity/"):
 		sse()
 		for _, ev := range identityEvents(slug) {
@@ -475,6 +480,42 @@ func copyEvents(family, kind, value string) []peerEvent {
 		}
 		itemDone.data = strings.Replace(itemDone.data, `"type":"`+family+`"`, `"type":"`+closingKind+`"`, 1)
 		return append(head, done, itemDone, completed)
+	}
+	return nil
+}
+
+// numberedEvents is a Responses stream in which the proxy must add records of
+// its own: a tool call's arguments, held until they end ("tool"), text that
+// ends in the start of the credential ("text"), and two tool calls cut off at
+// the length limit ("cut-off").
+func numberedEvents(slug, value string) []peerEvent {
+	switch slug {
+	case "tool":
+		return argumentEvents("function_call", argumentText("escaped", value))
+	case "text":
+		text, _ := json.Marshal("see " + value[:20])
+		at := `"item_id":"msg_1","output_index":0,"content_index":0,`
+		return []peerEvent{
+			{"response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`},
+			{"response.content_part.added", `{"type":"response.content_part.added",` + at + `"part":{"type":"output_text","text":""}}`},
+			{"response.output_text.delta", `{"type":"response.output_text.delta",` + at + `"delta":` + string(text) + `}`},
+			{"response.output_text.done", `{"type":"response.output_text.done",` + at + `"text":` + string(text) + `}`},
+			{"response.completed", `{"type":"response.completed","response":{"id":"resp_1","status":"completed"}}`},
+		}
+	case "cut-off":
+		item := func(event string, output int, arguments string) peerEvent {
+			return peerEvent{event, fmt.Sprintf(`{"type":"%s","output_index":%d,"item":{"id":"fc_%d","type":"function_call","call_id":"call_%d","name":"lookup","arguments":"%s"}}`, event, output, output, output, arguments)}
+		}
+		done := func(output int) peerEvent {
+			return peerEvent{"response.function_call_arguments.done", fmt.Sprintf(`{"type":"response.function_call_arguments.done","item_id":"fc_%d","output_index":%d,"arguments":"{\"n\":"}`, output, output)}
+		}
+		return []peerEvent{
+			item("response.output_item.added", 0, ""), item("response.output_item.added", 1, ""),
+			argDelta("fc_0", 0, `{"n":`), argDelta("fc_1", 1, `{"n":`),
+			done(0), item("response.output_item.done", 0, `{\"n\":`),
+			done(1), item("response.output_item.done", 1, `{\"n\":`),
+			{"response.incomplete", `{"type":"response.incomplete","response":{"id":"resp_1","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"}}}`},
+		}
 	}
 	return nil
 }

@@ -161,6 +161,30 @@ func TestCanonicalResponseProjection(t *testing.T) {
 		requireAbsent(t, "responses stream", string(responses)+deltas["fc_1"]+done["fc_1"], r1, r2)
 	})
 
+	// A client may require the number of every event (Grok 1.0.116 ends the
+	// turn without it), so a record the proxy adds takes the next one.
+	for slug, added := range map[string]int{"tool": 1, "text": 1, "cut-off": 2} {
+		t.Run("records added to a numbered stream keep its order: "+slug, func(t *testing.T) {
+			body := projectionBody(t, client, "/v1/numbered/"+slug)
+			events := projectedEvents(body)
+			require.Len(t, events, len(numberedEvents(slug, r1))+added)
+			ended := map[string]bool{}
+			for i, ev := range events {
+				var record struct {
+					Number *int   `json:"sequence_number"`
+					Type   string `json:"type"`
+					Item   string `json:"item_id"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(ev.data), &record))
+				require.NotNil(t, record.Number, "%s has no sequence_number", record.Type)
+				require.Equal(t, i, *record.Number, "%s is out of order", record.Type)
+				require.False(t, strings.HasSuffix(record.Type, ".delta") && ended[record.Item], "text of %s follows its end", record.Item)
+				ended[record.Item] = ended[record.Item] || strings.HasSuffix(record.Type, ".done")
+			}
+			requireAbsent(t, "numbered stream", string(body), r1, r2)
+		})
+	}
+
 	t.Run("a numeric source in retry is projected or refused, never sent", func(t *testing.T) {
 		resp, err := send("/v1/retry", numberHeader)
 		require.NoError(t, err)
