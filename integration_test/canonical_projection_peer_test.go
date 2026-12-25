@@ -493,7 +493,7 @@ func numberedEvents(slug, value string) []peerEvent {
 	case "tool":
 		return argumentEvents("function_call", argumentText("escaped", value))
 	case "text":
-		text, _ := json.Marshal("see " + value[:8])
+		text, _ := json.Marshal("see " + value[:6])
 		at := `"item_id":"msg_1","output_index":0,"content_index":0,`
 		return []peerEvent{
 			{"response.output_item.added", `{"type":"response.output_item.added","output_index":0,"item":{"id":"msg_1","type":"message","role":"assistant","content":[]}}`},
