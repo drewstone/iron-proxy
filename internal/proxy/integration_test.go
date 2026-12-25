@@ -969,25 +969,90 @@ func TestIntegration_DirectHTTPS_HTTP1Trailers(t *testing.T) {
 	const fakeHost = "direct-h1.example.com"
 	_, httpsAddr, caPool := startDirectHTTPSProxy(t, []string{fakeHost}, upstream.Listener.Addr().String(), logger)
 
-	client := &http.Client{
-		Transport: &http.Transport{
-			TLSClientConfig: &tls.Config{RootCAs: caPool, ServerName: fakeHost, NextProtos: []string{"http/1.1"}},
-			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return (&net.Dialer{}).DialContext(ctx, "tcp", httpsAddr)
-			},
-		},
-	}
-	defer client.CloseIdleConnections()
-
-	resp, err := client.Get("https://" + fakeHost + "/test")
-	require.NoError(t, err)
+	resp := getDirectHTTPS(t, httpsAddr, caPool, fakeHost, 1)
 	defer func() { _ = resp.Body.Close() }()
 
-	require.Equal(t, 1, resp.ProtoMajor, "client must speak HTTP/1.1 to the proxy")
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	require.Equal(t, "trailer body", string(body))
 	require.Equal(t, "trailer-value", resp.Trailer.Get("X-Test-Trailer"))
+}
+
+// getDirectHTTPS asks the direct HTTPS listener for https://host/test, over
+// HTTP/1.1 or HTTP/2 alone.
+func getDirectHTTPS(t *testing.T, httpsAddr string, caPool *x509.CertPool, host string, major int) *http.Response {
+	t.Helper()
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(major == 1)
+	protocols.SetHTTP2(major == 2)
+	clientTLSConfig := &tls.Config{RootCAs: caPool, ServerName: host, NextProtos: []string{map[int]string{1: "http/1.1", 2: "h2"}[major]}}
+	client := &http.Client{
+		Transport: &http.Transport{
+			Protocols:       protocols,
+			TLSClientConfig: clientTLSConfig,
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return (&tls.Dialer{Config: clientTLSConfig}).DialContext(ctx, "tcp", httpsAddr)
+			},
+		},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+
+	resp, err := client.Get("https://" + host + "/test")
+	require.NoError(t, err)
+	require.Equal(t, major, resp.ProtoMajor, "the direct HTTPS listener must serve this protocol")
+	return resp
+}
+
+// TestIntegration_ResponseHasNoConnectionHeaders verifies an HTTP/1.1 upstream's
+// connection headers stop at the proxy. HTTP/2 forbids them, and curl ends such
+// a response with a stream error. Go's own HTTP/2 client hides Keep-Alive, which
+// its HTTP/1.1 client shows.
+func TestIntegration_ResponseHasNoConnectionHeaders(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	cases := []struct {
+		contentType string
+		major       int
+	}{
+		{"text/plain", 1}, {"text/plain", 2}, {"text/event-stream", 1}, {"text/event-stream", 2},
+	}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("%s over HTTP/%d", tc.contentType, tc.major), func(t *testing.T) {
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				w.Header().Set("Connection", "keep-alive, X-Hop")
+				w.Header().Set("Keep-Alive", "timeout=5")
+				w.Header().Set("Proxy-Connection", "keep-alive")
+				w.Header().Set("X-Hop", "named by Connection")
+				w.Header().Set("X-Custom", "keepme")
+				w.Header().Set("Trailer", "X-Test-Trailer")
+				_, _ = fmt.Fprint(w, "data: body\n\n") // the client reads what arrived
+				w.Header().Set("X-Test-Trailer", "trailer-value")
+			}))
+			defer upstream.Close()
+
+			const fakeHost = "connection-headers.example.com"
+			_, httpsAddr, caPool := startDirectHTTPSProxy(t, []string{fakeHost}, upstream.Listener.Addr().String(), logger)
+			resp := getDirectHTTPS(t, httpsAddr, caPool, fakeHost, tc.major)
+			defer func() { _ = resp.Body.Close() }()
+
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "data: body\n\n", string(body))
+			var left []string
+			for _, name := range []string{"Connection", "Keep-Alive", "Proxy-Connection", "X-Hop"} {
+				if len(resp.Header.Values(name)) > 0 {
+					left = append(left, name)
+				}
+			}
+			require.Empty(t, left)
+			require.Equal(t, "keepme", resp.Header.Get("X-Custom"))
+			require.Equal(t, "trailer-value", resp.Trailer.Get("X-Test-Trailer"))
+		})
+	}
 }
 
 // TestIntegration_DirectHTTPS_HTTP2 verifies the direct HTTPS MITM listener
@@ -1004,25 +1069,9 @@ func TestIntegration_DirectHTTPS_HTTP2(t *testing.T) {
 	const fakeHost = "direct-h2.example.com"
 	_, httpsAddr, caPool := startDirectHTTPSProxy(t, []string{fakeHost}, upstream.Listener.Addr().String(), logger)
 
-	clientTLSConfig := &tls.Config{RootCAs: caPool, ServerName: fakeHost, NextProtos: []string{"h2"}}
-	protocols := new(http.Protocols)
-	protocols.SetHTTP2(true)
-	client := &http.Client{
-		Transport: &http.Transport{
-			Protocols:       protocols,
-			TLSClientConfig: clientTLSConfig,
-			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return (&tls.Dialer{Config: clientTLSConfig}).DialContext(ctx, "tcp", httpsAddr)
-			},
-		},
-	}
-	defer client.CloseIdleConnections()
-
-	resp, err := client.Get("https://" + fakeHost + "/test")
-	require.NoError(t, err)
+	resp := getDirectHTTPS(t, httpsAddr, caPool, fakeHost, 2)
 	defer func() { _ = resp.Body.Close() }()
 
-	require.Equal(t, 2, resp.ProtoMajor, "direct HTTPS listener must serve HTTP/2")
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)

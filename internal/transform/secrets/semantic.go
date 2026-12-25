@@ -126,6 +126,9 @@ type lane struct {
 	// flush rebuilds a record that carries only text in this lane, with the
 	// identity of the last record that continued it.
 	flush func(text string) (event, data string)
+	// at and number are an unfinished lane's place among the deferred records
+	// and the sequence number kept for the record that will send its text.
+	at, number int
 }
 
 // lanePart is one string of a record that continues a lane.
@@ -186,6 +189,11 @@ type sseProjector struct {
 	truncating bool
 	unfinished []*lane
 	deferred   []byte
+	// numbered is set once a record carries a sequence_number. next is then the
+	// number of the next record sent, and added counts the projector's own
+	// records, by which every later number of the stream moves up.
+	numbered    bool
+	next, added int
 	// split fences values that are not one lane, such as log probabilities.
 	split *splitFence
 }
@@ -394,19 +402,28 @@ func (p *sseProjector) record(ev sseEvent, data string) ([]byte, string, error) 
 	}
 	p.truncating = plan.truncated
 	defer func() { p.truncating = false }()
+	number := doc.get("sequence_number")
+	sequence, sequenced := number.index()
+	if sequenced {
+		p.numbered, p.next = true, sequence+p.added
+	}
 	// A record that says the stream was cut off releases the arguments that
-	// ended unfinished, with the flat scrub, and the records that waited.
+	// ended unfinished, with the flat scrub, each before the records that
+	// waited behind it.
 	var released []byte
 	if plan.truncated && len(p.unfinished) > 0 {
+		waited := 0
 		for _, l := range p.unfinished {
 			out, _ := p.scrub.scan(nil, l.held, true)
 			p.argBytes -= len(l.held)
 			l.held = nil
-			if released, err = p.writeLane(released, l, out); err != nil {
+			released = append(released, p.deferred[waited:l.at]...)
+			waited = l.at
+			if released, err = p.writeLane(released, l, out, l.number); err != nil {
 				return nil, "", err
 			}
 		}
-		released = append(released, p.deferred...)
+		released = append(released, p.deferred[waited:]...)
 		p.unfinished, p.deferred = nil, nil
 	}
 	type replacement struct {
@@ -490,9 +507,21 @@ func (p *sseProjector) record(ev sseEvent, data string) ([]byte, string, error) 
 		}
 	}
 	p.terminal = p.terminal || plan.terminal
+	if sequenced {
+		if p.next != sequence {
+			replaced = append(replaced, replacement{value: number, text: strconv.Itoa(p.next)})
+			slices.SortFunc(replaced, func(a, b replacement) int { return a.value.start - b.value.start })
+		}
+		p.next++
+	}
 	record, last := []byte(nil), 0
 	for _, r := range replaced {
-		record = appendJSONString(append(record, data[last:r.value.start]...), r.text)
+		record = append(record, data[last:r.value.start]...)
+		if r.value == number {
+			record = append(record, r.text...)
+		} else {
+			record = appendJSONString(record, r.text)
+		}
 		last = r.value.end
 	}
 	final, err := p.finish(append(record, data[last:]...), data)
@@ -513,6 +542,7 @@ func (p *sseProjector) flush(dst []byte, closes func(*lane) bool) ([]byte, error
 		out, _, err := p.projectLane(l, l.held, true)
 		if errors.Is(err, errUnfinished) {
 			l.closed = true
+			l.at, l.number = len(p.deferred)+len(dst), p.takeNumber()
 			p.unfinished = append(p.unfinished, l)
 			continue
 		}
@@ -520,19 +550,33 @@ func (p *sseProjector) flush(dst []byte, closes func(*lane) bool) ([]byte, error
 			return dst, err
 		}
 		l.held, l.closed = nil, true
-		if dst, err = p.writeLane(dst, l, out); err != nil {
+		if len(out) == 0 {
+			continue
+		}
+		if dst, err = p.writeLane(dst, l, out, p.takeNumber()); err != nil {
 			return dst, err
 		}
 	}
 	return dst, nil
 }
 
-// writeLane writes a record that carries the rest of an ended lane's text.
-func (p *sseProjector) writeLane(dst []byte, l *lane, out []byte) ([]byte, error) {
-	if len(out) == 0 {
-		return dst, nil
+// takeNumber is the sequence number of a record the projector adds itself. In
+// a stream that numbers its records, every later number moves up by one.
+func (p *sseProjector) takeNumber() int {
+	number := p.next
+	if p.numbered {
+		p.next++
+		p.added++
 	}
+	return number
+}
+
+// writeLane writes a record that carries the rest of an ended lane's text.
+func (p *sseProjector) writeLane(dst []byte, l *lane, out []byte, number int) ([]byte, error) {
 	name, data := l.flush(string(out))
+	if p.numbered {
+		data = strings.TrimSuffix(data, "}") + `,"sequence_number":` + strconv.Itoa(number) + "}"
+	}
 	record, err := p.finish([]byte(data), "")
 	if err != nil {
 		return dst, err

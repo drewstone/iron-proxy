@@ -692,6 +692,10 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 		}
 	}
 
+	// The upstream's hop-by-hop headers end here: HTTP/2 forbids them, and a
+	// strict client such as curl refuses the whole response over one of them.
+	removeHopByHopHeaders(resp.Header)
+
 	// Wrap response body for lazy buffering by transforms.
 	resp.Body = transform.NewBufferedBody(resp.Body, bodyLimits.MaxResponseBodyBytes)
 
@@ -838,7 +842,7 @@ func headerHasToken(h http.Header, name, token string) bool {
 
 // hopByHopHeaders are the headers consumed at the connection boundary per
 // RFC 7230 §6.1, plus Proxy-Connection (a common non-standard variant).
-// These must not be forwarded to the upstream.
+// These must not be forwarded, neither to the upstream nor to the client.
 var hopByHopHeaders = []string{
 	"Connection",
 	"Proxy-Connection",
@@ -851,10 +855,9 @@ var hopByHopHeaders = []string{
 	"Upgrade",
 }
 
-// sanitizeUpstreamHeaders removes hop-by-hop headers and any header named
-// by the client's Connection header before the request is forwarded
-// upstream. Modeled after net/http/httputil.ReverseProxy.
-func sanitizeUpstreamHeaders(h http.Header) {
+// removeHopByHopHeaders removes hop-by-hop headers and any header named by the
+// message's Connection header. Modeled after net/http/httputil.ReverseProxy.
+func removeHopByHopHeaders(h http.Header) {
 	// Collect Connection-named tokens before deleting Connection itself.
 	var connectionTokens []string
 	for _, v := range h.Values("Connection") {
@@ -866,16 +869,21 @@ func sanitizeUpstreamHeaders(h http.Header) {
 		}
 	}
 
-	// Preserve TE: trailers for gRPC-over-HTTP/1.1 compatibility, matching
-	// net/http/httputil.ReverseProxy.
-	keepTrailers := headerHasToken(h, "Te", "trailers")
-
 	for _, name := range hopByHopHeaders {
 		h.Del(name)
 	}
 	for _, name := range connectionTokens {
 		h.Del(name)
 	}
+}
+
+// sanitizeUpstreamHeaders removes a request's hop-by-hop headers before it is
+// forwarded upstream.
+func sanitizeUpstreamHeaders(h http.Header) {
+	// Preserve TE: trailers for gRPC-over-HTTP/1.1 compatibility, matching
+	// net/http/httputil.ReverseProxy.
+	keepTrailers := headerHasToken(h, "Te", "trailers")
+	removeHopByHopHeaders(h)
 	if keepTrailers {
 		h.Set("Te", "trailers")
 	}
