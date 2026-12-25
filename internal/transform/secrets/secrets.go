@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -37,8 +38,12 @@ type secretsConfig struct {
 }
 
 type secretEntry struct {
-	Presentation *presentationConfig    `yaml:"presentation,omitempty"`
-	ExpiresAt    time.Time              `yaml:"expires_at,omitempty"`
+	Presentation *presentationConfig `yaml:"presentation,omitempty"`
+	ExpiresAt    time.Time           `yaml:"expires_at,omitempty"`
+	// EndedMessage is what a request is told once expires_at has passed: the
+	// login has ended and nothing renews it. Without it the refusal is the
+	// general one.
+	EndedMessage string                 `yaml:"ended_message,omitempty"`
 	Source       yaml.Node              `yaml:"source"`
 	Rules        []hostmatch.RuleConfig `yaml:"rules"`
 	Inject       *injectConfig          `yaml:"inject,omitempty"`
@@ -58,6 +63,7 @@ type secretEntry struct {
 type replaceConfig struct {
 	Presentation              *presentationConfig `yaml:"-"`
 	ExpiresAt                 time.Time           `yaml:"-"`
+	EndedMessage              string              `yaml:"-"`
 	ProxyValue                string              `yaml:"proxy_value"`
 	MatchHeaders              []string            `yaml:"match_headers,omitempty"`
 	MatchBody                 bool                `yaml:"match_body,omitempty"`
@@ -82,6 +88,7 @@ type injectConfig struct {
 type resolvedSecret struct {
 	presentation *presentationConfig
 	expiresAt    time.Time
+	endedMessage string
 	source       secretSource
 	mode         string // "replace" or "inject"
 	rules        []hostmatch.Rule
@@ -278,6 +285,7 @@ func newFromConfig(cfg secretsConfig, registry sourceBuilderRegistry) (*Secrets,
 				source:                    source,
 				presentation:              replace.Presentation,
 				expiresAt:                 replace.ExpiresAt,
+				endedMessage:              replace.EndedMessage,
 				mode:                      "replace",
 				proxyValue:                replace.ProxyValue,
 				matchHeaders:              matchers,
@@ -332,7 +340,7 @@ func newFromConfig(cfg secretsConfig, registry sourceBuilderRegistry) (*Secrets,
 // normalizeEntry validates the entry and returns either a replaceConfig or injectConfig.
 // It handles legacy top-level fields by normalizing them into a replaceConfig.
 func normalizeEntry(i int, entry *secretEntry) (*replaceConfig, *injectConfig, error) {
-	if entry.Presentation != nil || !entry.ExpiresAt.IsZero() {
+	if entry.Presentation != nil || !entry.ExpiresAt.IsZero() || entry.EndedMessage != "" {
 		replace, err := canonicalConfig(entry)
 		return replace, nil, err
 	}
@@ -425,10 +433,16 @@ func (s *Secrets) TransformRequest(ctx context.Context, tctx *transform.Transfor
 	}
 
 	var plaintextSkipped []string
+	var ended string
 
 	for _, sec := range s.secrets {
 		if sec.presentation != nil {
 			locations, err := sec.swapCanonical(ctx, tctx, req)
+			if errors.Is(err, errLoginEnded) && sec.endedMessage != "" {
+				// Said only if nothing else refuses this request.
+				ended = sec.endedMessage
+				continue
+			}
 			if err != nil {
 				tctx.Annotate("reject_reason", "canonical_secret_refused")
 				return &transform.TransformResult{Action: transform.ActionReject}, nil
@@ -500,6 +514,11 @@ func (s *Secrets) TransformRequest(ctx context.Context, tctx *transform.Transfor
 			tctx.Annotate("rejected", name)
 			return &transform.TransformResult{Action: transform.ActionReject}, nil
 		}
+	}
+
+	if ended != "" {
+		tctx.Annotate("reject_reason", "stored_login_ended")
+		return &transform.TransformResult{Action: transform.ActionReject, Response: transform.EndedLoginResponse(req, ended)}, nil
 	}
 
 	if len(swapped) > 0 {

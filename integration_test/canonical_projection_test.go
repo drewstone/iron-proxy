@@ -38,6 +38,9 @@ const (
 	projectionPlaceholder = "proxy-native-placeholder-0001"
 	digitsPlaceholder     = "900000000000000000000000000001"
 	wordPlaceholder       = "digits-word-placeholder"
+	endedPlaceholder      = "proxy-native-placeholder-ended"
+	lapsedPlaceholder     = "proxy-native-placeholder-lapsed"
+	endedMessage          = "The login saved as TEAM_LOGIN has ended. Sign in again."
 	publicEvents          = ": keepalive\n\nevent: delta\ndata: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"hello\"}]}}]}\n\ndata: plain text\n\n"
 )
 
@@ -95,6 +98,7 @@ func newProjectionFixture(t *testing.T) *projectionFixture {
 		"CACert": caCert, "CAKey": caKey, "Host": projectionHost, "ExpiresAt": expires,
 		"SourcePath": sourcePath, "Placeholder": projectionPlaceholder,
 		"DigitsPath": digitsPath, "DigitsPlaceholder": digitsPlaceholder, "WordPlaceholder": wordPlaceholder,
+		"EndedPlaceholder": endedPlaceholder, "LapsedPlaceholder": lapsedPlaceholder, "EndedMessage": endedMessage,
 	})
 	proxy := startProxy(t, proxyBinary(t), cfgPath, []string{
 		"HTTPS_PROXY=http://" + tunnel, "https_proxy=", "NO_PROXY=", "no_proxy=",
@@ -449,6 +453,49 @@ func TestCanonicalResponseProjectionRefusals(t *testing.T) {
 	writeSource(t, f.sourcePath, r2)
 	f.peer.current.Store(&r2)
 	time.Sleep(10 * time.Millisecond)
+
+	t.Run("only a request whose one fault is an ended login is told so", func(t *testing.T) {
+		ask := func(method, path string, credential map[string]string) (int, string) {
+			req, err := http.NewRequest(method, "https://"+projectionHost+path, strings.NewReader("{}"))
+			require.NoError(t, err)
+			for name, value := range credential {
+				req.Header.Set(name, value)
+			}
+			resp, err := client.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			requireAbsent(t, "refusal", string(body), r2, digits)
+			return resp.StatusCode, string(body)
+		}
+		bearer := func(placeholder string) map[string]string {
+			return map[string]string{"Authorization": "Bearer " + placeholder}
+		}
+		status, body := ask(http.MethodPost, "/v1/blob", bearer(endedPlaceholder))
+		require.Equal(t, http.StatusBadRequest, status)
+		require.JSONEq(t, `{"error":{"type":"login_ended","code":"STORED_LOGIN_ENDED","message":"`+endedMessage+`"}}`, body)
+
+		const general = `{"code":"EGRESS_REQUEST_REFUSED","host":"` + projectionHost + `","nextStep":"The secrets policy refused this request; box.egress.denials() lists every refusal.","policy":"secrets"}`
+		withFault := bearer(endedPlaceholder)
+		withFault["X-Digits-Word"] = "x" + wordPlaceholder
+		for name, tc := range map[string]struct {
+			method, path string
+			credential   map[string]string
+		}{
+			"no word that it cannot be renewed": {http.MethodPost, "/v1/blob", bearer(lapsedPlaceholder)},
+			"another path":                      {http.MethodPost, "/v1/untyped", bearer(endedPlaceholder)},
+			"another method":                    {http.MethodGet, "/v1/blob", bearer(endedPlaceholder)},
+			"a stand-in inside another value":   {http.MethodPost, "/v1/blob", bearer("x" + endedPlaceholder)},
+			"a fault in another credential":     {http.MethodPost, "/v1/blob", withFault},
+		} {
+			t.Run(name, func(t *testing.T) {
+				status, body := ask(tc.method, tc.path, tc.credential)
+				require.Equal(t, http.StatusForbidden, status)
+				require.Equal(t, general, body)
+			})
+		}
+	})
 
 	t.Run("a credential reflected as a response header name is refused", func(t *testing.T) {
 		// Go canonicalizes the lowercase name before the case-sensitive value

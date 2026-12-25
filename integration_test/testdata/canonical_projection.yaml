@@ -20,6 +20,31 @@ transforms:
   - name: secrets
     config:
       secrets:
+        # Logins whose end has passed: one the operator says cannot be renewed,
+        # one it says nothing of.
+        - source:
+            type: file
+            path: "{{.SourcePath}}"
+          presentation:
+            type: bearer
+          proxy_value: "{{.EndedPlaceholder}}"
+          expires_at: 2020-01-01T00:00:00Z
+          ended_message: "{{.EndedMessage}}"
+          rules:
+            - host: "{{.Host}}"
+              methods: ["POST"]
+              paths: ["/v1/blob"]
+        - source:
+            type: file
+            path: "{{.SourcePath}}"
+          presentation:
+            type: bearer
+          proxy_value: "{{.LapsedPlaceholder}}"
+          expires_at: 2020-01-01T00:00:00Z
+          rules:
+            - host: "{{.Host}}"
+              methods: ["POST"]
+              paths: ["/v1/blob"]
         - source:
             type: file
             path: "{{.SourcePath}}"

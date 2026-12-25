@@ -3,6 +3,7 @@ package secrets
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -41,6 +42,9 @@ func validCanonicalPath(value string) bool {
 	}
 	return true
 }
+
+// errLoginEnded refuses a request whose only fault is that the login's end has passed.
+var errLoginEnded = errors.New("canonical secret expired")
 
 func canonicalConfig(entry *secretEntry) (*replaceConfig, error) {
 	p := entry.Presentation
@@ -91,7 +95,10 @@ func canonicalConfig(entry *secretEntry) (*replaceConfig, error) {
 			}
 		}
 	}
-	return &replaceConfig{ProxyValue: entry.ProxyValue, Presentation: p, ExpiresAt: entry.ExpiresAt, TLSOnly: true, ScrubResponse: true, Require: entry.Require}, nil
+	if len(entry.EndedMessage) > 512 || !httpguts.ValidHeaderFieldValue(entry.EndedMessage) {
+		return nil, fmt.Errorf("invalid ended message")
+	}
+	return &replaceConfig{ProxyValue: entry.ProxyValue, Presentation: p, ExpiresAt: entry.ExpiresAt, EndedMessage: entry.EndedMessage, TLSOnly: true, ScrubResponse: true, Require: entry.Require}, nil
 }
 
 func authority(value string) (string, string, bool) {
@@ -262,15 +269,21 @@ func (sec *resolvedSecret) swapCanonical(ctx context.Context, tctx *transform.Tr
 	if err != nil || apply == nil {
 		return nil, err
 	}
-	if !sec.canonicalScope(tctx, req) || !time.Now().Before(sec.expiresAt) {
-		return nil, fmt.Errorf("canonical secret scope or expiry refused")
+	if !sec.canonicalScope(tctx, req) {
+		return nil, fmt.Errorf("canonical secret scope refused")
+	}
+	if !time.Now().Before(sec.expiresAt) {
+		return nil, errLoginEnded
 	}
 	value, err := sec.source.Get(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("canonical secret unavailable")
 	}
-	if !time.Now().Before(sec.expiresAt) || ((sec.presentation.Type == "header" || sec.presentation.Type == "bearer") && !httpguts.ValidHeaderFieldValue(value)) {
-		return nil, fmt.Errorf("canonical secret expired or invalid")
+	if !time.Now().Before(sec.expiresAt) {
+		return nil, errLoginEnded
+	}
+	if (sec.presentation.Type == "header" || sec.presentation.Type == "bearer") && !httpguts.ValidHeaderFieldValue(value) {
+		return nil, fmt.Errorf("canonical secret invalid")
 	}
 	apply(value)
 	rememberScrub(req, sec, value)

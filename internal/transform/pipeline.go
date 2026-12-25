@@ -160,6 +160,17 @@ func OutsideRuleResponse(req *http.Request) *http.Response {
 		host+" is on this sandbox's egress allowlist, but this method and path are outside its rule ("+code+")")
 }
 
+// EndedLoginResponse refuses a request whose login has ended and cannot be
+// renewed. It is a 400 with the message where model clients read one: Codex
+// repeats a 401, 403 or 409 before it stops, and Grok and Kimi show a person
+// only error.message.
+func EndedLoginResponse(req *http.Request, message string) *http.Response {
+	const code = "STORED_LOGIN_ENDED"
+	return refusalWith(req, http.StatusBadRequest, code, message, map[string]any{
+		"error": map[string]string{"type": "login_ended", "code": code, "message": message},
+	})
+}
+
 func refusedHost(req *http.Request) string {
 	if h, _, err := net.SplitHostPort(req.Host); err == nil {
 		return h
@@ -168,15 +179,19 @@ func refusedHost(req *http.Request) string {
 }
 
 func refusal(req *http.Request, host, policy, code, nextStep, message string) *http.Response {
-	body, _ := json.Marshal(map[string]string{"code": code, "host": host, "policy": policy, "nextStep": nextStep})
+	return refusalWith(req, http.StatusForbidden, code, message, map[string]string{"code": code, "host": host, "policy": policy, "nextStep": nextStep})
+}
+
+func refusalWith(req *http.Request, status int, code, message string, content any) *http.Response {
+	body, _ := json.Marshal(content)
 	// A CONNECT refusal's body reaches no client: these headers, and the status
 	// line the tunnel writes from the message, are what clients show.
 	header := http.Header{"Content-Type": {"application/json"}}
 	header.Set(RejectReasonHeader, code)
 	header.Set(RejectMessageHeader, message)
 	return &http.Response{
-		StatusCode:    http.StatusForbidden,
-		Status:        "403 Forbidden",
+		StatusCode:    status,
+		Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
 		Proto:         "HTTP/1.1",
 		ProtoMajor:    1,
 		ProtoMinor:    1,
