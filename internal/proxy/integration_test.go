@@ -990,6 +990,70 @@ func TestIntegration_DirectHTTPS_HTTP1Trailers(t *testing.T) {
 	require.Equal(t, "trailer-value", resp.Trailer.Get("X-Test-Trailer"))
 }
 
+// getOverHTTP2 asks the direct HTTPS listener for https://host/test as an h2 client.
+func getOverHTTP2(t *testing.T, httpsAddr string, caPool *x509.CertPool, host string) *http.Response {
+	t.Helper()
+	clientTLSConfig := &tls.Config{RootCAs: caPool, ServerName: host, NextProtos: []string{"h2"}}
+	protocols := new(http.Protocols)
+	protocols.SetHTTP2(true)
+	client := &http.Client{
+		Transport: &http.Transport{
+			Protocols:       protocols,
+			TLSClientConfig: clientTLSConfig,
+			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				return (&tls.Dialer{Config: clientTLSConfig}).DialContext(ctx, "tcp", httpsAddr)
+			},
+		},
+	}
+	t.Cleanup(client.CloseIdleConnections)
+
+	resp, err := client.Get("https://" + host + "/test")
+	require.NoError(t, err)
+	require.Equal(t, 2, resp.ProtoMajor, "direct HTTPS listener must serve HTTP/2")
+	return resp
+}
+
+// TestIntegration_HTTP2ResponseHasNoConnectionHeaders verifies an HTTP/1.1
+// upstream's connection headers stop at the proxy. HTTP/2 forbids them, and curl
+// ends such a response with a stream error.
+func TestIntegration_HTTP2ResponseHasNoConnectionHeaders(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping integration test in short mode")
+	}
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+
+	for _, contentType := range []string{"text/plain", "text/event-stream"} {
+		t.Run(contentType, func(t *testing.T) {
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", contentType)
+				w.Header().Set("Connection", "keep-alive, X-Hop")
+				w.Header().Set("Keep-Alive", "timeout=5")
+				w.Header().Set("Proxy-Connection", "keep-alive")
+				w.Header().Set("X-Hop", "named by Connection")
+				w.Header().Set("X-Custom", "keepme")
+				w.Header().Set("Trailer", "X-Test-Trailer")
+				_, _ = fmt.Fprint(w, "data: body\n\n") // the client reads what arrived
+				w.Header().Set("X-Test-Trailer", "trailer-value")
+			}))
+			defer upstream.Close()
+
+			const fakeHost = "connection-headers.example.com"
+			_, httpsAddr, caPool := startDirectHTTPSProxy(t, []string{fakeHost}, upstream.Listener.Addr().String(), logger)
+			resp := getOverHTTP2(t, httpsAddr, caPool, fakeHost)
+			defer func() { _ = resp.Body.Close() }()
+
+			body, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+			require.Equal(t, "data: body\n\n", string(body))
+			for _, name := range []string{"Connection", "Keep-Alive", "Proxy-Connection", "X-Hop"} {
+				require.Empty(t, resp.Header.Values(name), name)
+			}
+			require.Equal(t, "keepme", resp.Header.Get("X-Custom"))
+			require.Equal(t, "trailer-value", resp.Trailer.Get("X-Test-Trailer"))
+		})
+	}
+}
+
 // TestIntegration_DirectHTTPS_HTTP2 verifies the direct HTTPS MITM listener
 // (not the CONNECT tunnel) negotiates h2 and forwards response trailers.
 func TestIntegration_DirectHTTPS_HTTP2(t *testing.T) {
@@ -1004,25 +1068,9 @@ func TestIntegration_DirectHTTPS_HTTP2(t *testing.T) {
 	const fakeHost = "direct-h2.example.com"
 	_, httpsAddr, caPool := startDirectHTTPSProxy(t, []string{fakeHost}, upstream.Listener.Addr().String(), logger)
 
-	clientTLSConfig := &tls.Config{RootCAs: caPool, ServerName: fakeHost, NextProtos: []string{"h2"}}
-	protocols := new(http.Protocols)
-	protocols.SetHTTP2(true)
-	client := &http.Client{
-		Transport: &http.Transport{
-			Protocols:       protocols,
-			TLSClientConfig: clientTLSConfig,
-			DialTLSContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				return (&tls.Dialer{Config: clientTLSConfig}).DialContext(ctx, "tcp", httpsAddr)
-			},
-		},
-	}
-	defer client.CloseIdleConnections()
-
-	resp, err := client.Get("https://" + fakeHost + "/test")
-	require.NoError(t, err)
+	resp := getOverHTTP2(t, httpsAddr, caPool, fakeHost)
 	defer func() { _ = resp.Body.Close() }()
 
-	require.Equal(t, 2, resp.ProtoMajor, "direct HTTPS listener must serve HTTP/2")
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	body, err := io.ReadAll(resp.Body)
 	require.NoError(t, err)
